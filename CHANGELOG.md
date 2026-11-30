@@ -9,6 +9,19 @@ Versions follow [SemVer](https://semver.org).
 
 ## Unreleased
 
+### MTCore 0.7.26737 vendor upgrade
+
+Re-pinned every RID's `MTShared.dll` to 0.7.26737 (x64 RIDs: the verified
+win-x64 installer bytes; arm64 RIDs: the same assembly, PE Machine normalized).
+The public API change is additive (sub-account types and `UDPClient` methods), but
+`NetworkMessageType` gained `SUBACCOUNTS_*` (153-156) and `BUY_API_LIMITS_RESULT`
+(169), shifting every later id by +4/+5 (e.g. `CORE_TO_CLIENT_NOTIFICATION`
+157 -> 161, `AUTO_STOP_*` 169-172 -> 174-177). Against a 26737 core the 26721 DLL
+missed algo-action acks (30 s timeouts) and returned an empty autostops list.
+No call-site changes: the client uses the enum symbolically, so a rebuild against
+the new DLL picks up the new ids. Sub-account tools are not exposed yet. The
+macOS/Linux archive URLs still reference 725925 (726737 is not published).
+
 ### MTCore 0.7.26721 vendor upgrade
 
 Re-pinned the win-x64 `MTShared.dll` to 0.7.26721. That build inserts
