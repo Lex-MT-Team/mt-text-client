@@ -51,9 +51,26 @@ public sealed class MtCore26721WireLayoutUnitTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void Vendor_pin_is_core_26721()
+    public void Vendor_pin_is_core_26737()
     {
-        CoreStatusStore.ExpectedCoreBuild.Should().Be("0.7.26721");
+        CoreStatusStore.ExpectedCoreBuild.Should().Be("0.7.26737");
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void NetworkMessageType_ordinals_match_core_26737()
+    {
+        // 0.7.26737 inserted SUBACCOUNTS_* (153-156) and BUY_API_LIMITS_RESULT (169),
+        // shifting every later message id. A client on the 26721 DLL sends/expects the
+        // old ids, so a 26737 core never routes its notifications/autostop results.
+        ((Int32)NetworkMessageType.SUBACCOUNTS_SUBSCRIBE).Should().Be(153);
+        ((Int32)NetworkMessageType.AUTO_BUY_SUBSCRIBE).Should().Be(157);
+        ((Int32)NetworkMessageType.CORE_TO_CLIENT_NOTIFICATION).Should().Be(161);
+        ((Int32)NetworkMessageType.BUY_API_LIMITS_RESULT).Should().Be(169);
+        ((Int32)NetworkMessageType.AUTO_STOP_SUBSCRIBE).Should().Be(174);
+        ((Int32)NetworkMessageType.AUTO_STOP_RESULT).Should().Be(177);
+        ((Int32)NetworkMessageType.BLACK_LIST_RESULT).Should().Be(181);
+        ((Int32)NetworkMessageType.LEVERAGE_AUTO_ADJUSTMENT_RESULT).Should().Be(185);
     }
 
     [Fact]
