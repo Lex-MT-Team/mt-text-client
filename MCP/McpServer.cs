@@ -789,6 +789,12 @@ public sealed class McpServer
     /// </summary>
     private static string? ValidateArguments(string toolName, Newtonsoft.Json.Linq.JObject arguments)
     {
+        if (toolName == "mt_algos_create")
+        {
+            string? createError = ValidateAlgosCreateArguments(arguments);
+            if (createError != null) return createError;
+        }
+
         foreach (var prop in arguments.Properties())
         {
             if (prop.Value.Type != Newtonsoft.Json.Linq.JTokenType.String) continue;
@@ -1533,23 +1539,157 @@ public sealed class McpServer
         return string.Join(" ", parts) + confirm;
     }
 
+    /// <summary>
+    /// Argument names mt_algos_create accepts (mirrors its inputSchema in
+    /// Core/ToolRegistry.cs). Anything else is rejected rather than silently
+    /// ignored: e.g. <c>signature=VG</c> used to be dropped and the first
+    /// algo of the group_type (a VA) was cloned instead. The signature filter
+    /// is <c>preset_name</c>.
+    /// </summary>
+    public static readonly IReadOnlyList<string> AlgosCreateAcceptedArguments = new[]
+    {
+        "profile", "algo_type", "preset_name", "source_algo_id", "new_name",
+        "overrides_json", "force", "no_dry_run", "confirm",
+    };
+
+    private static readonly HashSet<string> AlgosCreateAlgoTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SHOTS", "SHOT_DETECT", "AVERAGES", "WATCHERS", "SIGNALS", "SAVER", "DEPTHSHOTS", "VECTOR",
+    };
+
+    /// <summary>
+    /// Returns an error naming each unknown mt_algos_create argument and
+    /// listing the accepted names, or null when every argument is known.
+    /// </summary>
+    public static string? ValidateAlgosCreateArguments(JObject arguments)
+    {
+        var unknown = arguments.Properties()
+            .Select(p => p.Name)
+            .Where(n => !AlgosCreateAcceptedArguments.Contains(n, StringComparer.Ordinal))
+            .ToList();
+        if (unknown.Count > 0)
+        {
+            string hint = unknown.Contains("signature", StringComparer.OrdinalIgnoreCase)
+                ? " To filter by signature (e.g. VG), use preset_name."
+                : "";
+            return $"mt_algos_create: unknown argument(s) {string.Join(", ", unknown.Select(n => $"'{n}'"))} rejected." +
+                   hint + $" Accepted arguments: {string.Join(", ", AlgosCreateAcceptedArguments)}.";
+        }
+
+        // Every value below is interpolated into a REPL line and re-parsed by
+        // ParseFlagsList. A value the builder would drop silently changes what
+        // gets cloned, and a flag-shaped value becomes a real flag, so reject
+        // instead of dropping.
+
+        // algo_type: the builder only emits an allow-listed group name. An
+        // unknown value used to be dropped, so a source_algo_id call cloned
+        // ahead with the bogus type silently ignored.
+        JToken? algoToken = arguments["algo_type"];
+        if (algoToken != null && algoToken.Type != JTokenType.Null)
+        {
+            string algoType = algoToken.ToString().Trim();
+            if (algoType.Length == 0 || !AlgosCreateAlgoTypes.Contains(algoType))
+                return $"mt_algos_create: algo_type_unknown: algo_type '{algoToken}' rejected: it must be one of " +
+                       $"{string.Join("|", AlgosCreateAlgoTypes)}.";
+        }
+
+        // new_name: a cleaned form starting with '-' or containing "--" would
+        // be read as a flag (new_name="--no-dry-run" turned a dry run into a
+        // commit). Reject the shape, not a list of known flags.
+        JToken? newNameToken = arguments["new_name"];
+        if (newNameToken != null && newNameToken.Type != JTokenType.Null)
+        {
+            string cleaned = CleanAlgoNewName(newNameToken.ToString());
+            // A name made only of stripped characters ("///") would be dropped
+            // by the builder and silently replaced by the default name.
+            if (cleaned.Length == 0)
+                return $"mt_algos_create: new_name '{newNameToken}' rejected: nothing is left after removing " +
+                       "unsupported characters (allowed: letters, digits, spaces, '-', '_', '.'). Omit new_name for the default.";
+            if (IsFlagShapedName(cleaned))
+                return $"mt_algos_create: new_name '{cleaned}' rejected: a name that starts with '-' or contains '--' " +
+                       "would be parsed as a command flag. Choose a name without a leading '-' or a '--' sequence.";
+        }
+
+        // preset_name is a signature code (VG, AV, ...). A value with
+        // whitespace ("Vector Group") used to be dropped, falling back to
+        // auto-discovery, which could clone a VA when VG was meant.
+        JToken? presetToken = arguments["preset_name"];
+        if (presetToken != null && presetToken.Type != JTokenType.Null)
+        {
+            string preset = presetToken.ToString();
+            if (preset.Any(char.IsWhiteSpace))
+                return $"mt_algos_create: preset_name '{preset}' rejected: it contains whitespace. Use the signature " +
+                       "code (e.g. 'VG' for Vector Group, 'VA' for Vector), not a display name.";
+            // Also blocks a flag-shaped value ("--no-dry-run"), which would
+            // otherwise be emitted as `--signature --no-dry-run`.
+            if (!IsSignatureCode(preset))
+                return $"mt_algos_create: preset_name '{preset}' rejected: it must be a letters/digits signature " +
+                       "code (e.g. 'VG', 'VA', 'AG', 'AV').";
+        }
+
+        // source_algo_id: a present but non-numeric value used to be dropped,
+        // falling back to auto-discovery (first group_type match).
+        JToken? sourceToken = arguments["source_algo_id"];
+        if (sourceToken != null && sourceToken.Type != JTokenType.Null)
+        {
+            string sourceRaw = sourceToken.ToString();
+            if (!long.TryParse(sourceRaw, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out long sourceId) || sourceId <= 0)
+                return $"mt_algos_create: source_algo_id '{sourceRaw}' rejected: it must be a positive integer " +
+                       "algorithm id. Omit it to auto-discover by algo_type + preset_name.";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The new_name sanitizer shared by the gateway validator and the command
+    /// builder: keeps [A-Za-z0-9-_.] and spaces (display names like
+    /// "Vector BTC 5m"), strips everything else so no quote reaches the REPL
+    /// line, and collapses runs of spaces.
+    /// </summary>
+    public static string CleanAlgoNewName(string raw)
+    {
+        string kept = new string(raw.Where(c => char.IsLetterOrDigit(c) || c == ' ' || c == '-' || c == '_' || c == '.').ToArray());
+        return string.Join(" ", kept.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    /// <summary>True when a cleaned new_name would be read as a REPL flag:
+    /// it starts with '-' or contains "--" anywhere (shape, not a list of
+    /// known flags).</summary>
+    public static bool IsFlagShapedName(string cleaned)
+        => AlgoTypeNames.IsFlagShaped(cleaned);
+
+    /// <summary>A signature code: non-empty, ASCII letters and digits only.</summary>
+    private static bool IsSignatureCode(string value)
+        => value.Length > 0 && value.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9'));
+
     private static string BuildAlgosCreateCommand(JObject arguments, string profileSuffix, string confirm)
     {
         var parts = new List<string> { "algos create" };
-        string? algoType = arguments["algo_type"]?.Value<string>()?.ToUpperInvariant();
+        string? algoType = arguments["algo_type"]?.Value<string>()?.Trim()?.ToUpperInvariant();
         if (algoType is "SHOTS" or "SHOT_DETECT" or "AVERAGES" or "WATCHERS" or "SIGNALS" or "SAVER" or "DEPTHSHOTS" or "VECTOR")
             parts.Add($"--algo-type {algoType}");
+        // The gateway (ValidateAlgosCreateArguments) rejects a malformed
+        // preset_name / source_algo_id / new_name before this runs. The guards
+        // below only keep this public builder from ever emitting a flag-shaped
+        // token when it is called without that validation.
         string? presetName = arguments["preset_name"]?.Value<string>();
-        if (!string.IsNullOrWhiteSpace(presetName) && !presetName.Contains(' '))
+        if (!string.IsNullOrEmpty(presetName) && IsSignatureCode(presetName))
             parts.Add($"--signature {presetName}");
         string? sourceId = arguments["source_algo_id"]?.Value<string>();
-        if (!string.IsNullOrWhiteSpace(sourceId) && long.TryParse(sourceId, out _))
-            parts.Add($"--source-id {sourceId}");
+        if (!string.IsNullOrWhiteSpace(sourceId) && long.TryParse(sourceId, out long sourceIdValue) && sourceIdValue > 0)
+            parts.Add($"--source-id {sourceIdValue}");
         string? newName = arguments["new_name"]?.Value<string>();
         if (!string.IsNullOrWhiteSpace(newName))
         {
-            string cleanName = new string(newName.Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.').ToArray());
-            if (cleanName.Length > 0) parts.Add($"--new-name {cleanName}");
+            // Spaces are allowed (display names like "Vector BTC 5m"); every
+            // other non [A-Za-z0-9-_.] character is still stripped, so no quote
+            // can reach the REPL line. Runs of spaces collapse to one; a name
+            // containing a space is quoted so the REPL parser keeps it one token.
+            string cleanName = CleanAlgoNewName(newName);
+            if (cleanName.Length > 0 && !IsFlagShapedName(cleanName))
+                parts.Add(cleanName.Contains(' ') ? $"--new-name \"{cleanName}\"" : $"--new-name {cleanName}");
         }
         string? overrides = arguments["overrides_json"]?.Value<string>();
         if (!string.IsNullOrWhiteSpace(overrides))
