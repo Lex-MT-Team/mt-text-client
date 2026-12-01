@@ -1390,6 +1390,24 @@ public sealed class CoreConnection : IDisposable
     /// <summary>
     /// Modify leverage for a symbol.
     /// </summary>
+    /// <summary>
+    /// Leverage type to put on a ModifyLeverageRequestData for the given exchange.
+    /// Binance: UNKNOWN, mirroring the native client — its leverage is keyed UNKNOWN, and
+    /// sending CROSS made the core refuse EVERY value with "No need to change leverage".
+    /// OKX: CROSS — OKX keys leverage CROSS / ISOLATED_LONG / ISOLATED_SHORT (no UNKNOWN
+    /// entry), and the core silently drops an UNKNOWN request (no ack, no change; live on
+    /// CORE 0.7.26737), while CROSS is acked in ~0.5 s and applied.
+    /// </summary>
+    public static LeverageType LeverageTypeForModify(ExchangeType exchange)
+    {
+        if (exchange == ExchangeType.OKX)
+        {
+            return LeverageType.CROSS;
+        }
+
+        return LeverageType.UNKNOWN;
+    }
+
     public NotificationMessageData? ModifyLeverage(
         MarketType marketType, string symbol, short leverage, int timeoutMs = 10_000)
     {
@@ -1404,11 +1422,7 @@ public sealed class CoreConnection : IDisposable
             marketType   = marketType,
             asset        = (symbol ?? string.Empty).ToLowerInvariant(),
             newLeverage  = leverage,
-            // Mirror the native client: with no leverage type selected it sends UNKNOWN.
-            // Sending CROSS made the core compare against a CROSS entry Binance doesn't
-            // have (its leverage is keyed UNKNOWN) and refuse EVERY value with
-            // "No need to change leverage for <sym>".
-            leverageType = LeverageType.UNKNOWN
+            leverageType = LeverageTypeForModify(Profile.Exchange)
         };
         return SendAndAwaitNotification<ModifyLeverageNotificationData>(
             send: () => _udpClient.SendModifyLeverageRequest(request),
