@@ -128,8 +128,12 @@ public sealed class AutoStopsCommand : ICommand
         IReadOnlyList<AutoStopOnBalanceData> balance = conn.AutoStopStore.Balance;
         IReadOnlyList<AutoStopOnReportsData> reports = conn.AutoStopStore.Reports;
 
+        AutoStopProfileSummary summary = AutoStopSummaries.From(conn.Name, conn.AutoStopStore);
         var sb = new StringBuilder();
-        sb.AppendLine($"[{conn.Name}] Balance auto-stops ({balance.Count}):");
+        sb.AppendLine($"[{conn.Name}] Auto-stops — {summary.Detail} (kind={summary.FilterKind}" +
+                      $"{(summary.FreshnessUtc is null ? "" : $", last update {summary.FreshnessUtc:HH:mm:ss}Z")})");
+        sb.AppendLine();
+        sb.AppendLine($"Balance auto-stops ({balance.Count}):");
         for (int i = 0; i < balance.Count; i++)
         {
             AutoStopOnBalanceData a = balance[i];
@@ -152,6 +156,7 @@ public sealed class AutoStopsCommand : ICommand
             new
             {
                 Server = conn.Name,
+                Summary = summary,
                 BalanceCount = balance.Count,
                 Balance = balance.Select((a, i) => new
                 {

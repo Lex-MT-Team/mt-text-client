@@ -32,6 +32,9 @@ public sealed class ConnectionHealthRecord
     /// <summary>UTC timestamp of the last successful connection or MTCore message received.</summary>
     public DateTime LastSeen { get; internal set; } = DateTime.UtcNow;
 
+    /// <summary>Last time the liveness watchdog forced a reconnect (loop guard).</summary>
+    public DateTime LastForcedReconnectUtc { get; internal set; }
+
     /// <summary>
     /// Current backoff delay before the next auto-reconnect attempt.
     /// Grows exponentially with <see cref="ReconnectCount"/>, capped at 5 minutes.

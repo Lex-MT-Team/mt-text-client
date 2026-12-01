@@ -17,8 +17,12 @@ public sealed class ConnectCommand : ICommand
     }
 
     public string Name => "connect";
-    public string Description => "Connect to MT-Core server(s)";
-    public string Usage => "connect <profile> | connect <p1> <p2> ... | connect all";
+    public string Description => "Connect to MT-Core server(s) and wait until the link is usable";
+    public string Usage => "connect <profile> [--wait <ms> | --no-wait] | connect <p1> <p2> ... | connect all";
+
+    /// <summary>Default readiness deadline: a scripted connect returns only after the link is usable.</summary>
+    private const int DefaultWaitMs = 8000;
+    private const int MultiWaitMs = 15000;
 
     public CommandResult Execute(string[] args)
     {
@@ -27,24 +31,63 @@ public sealed class ConnectCommand : ICommand
             return CommandResult.Fail(Usage);
         }
 
+        // --wait <ms> asks for an explicit readiness deadline; --no-wait restores the old fire-and-forget.
+        int waitMs = -1;
+        var names = new List<string>();
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i].Equals("--no-wait", StringComparison.OrdinalIgnoreCase))
+            {
+                waitMs = 0;
+            }
+            else if (args[i].Equals("--wait", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 < args.Length && int.TryParse(args[i + 1], out int parsed) && parsed >= 0)
+                {
+                    waitMs = parsed;
+                    i++;
+                }
+                else
+                {
+                    return CommandResult.Fail("--wait needs a millisecond value, e.g. connect my_profile --wait 8000");
+                }
+            }
+            else if (!args[i].StartsWith("--", StringComparison.Ordinal))
+            {
+                names.Add(args[i]);
+            }
+        }
+
+        if (names.Count == 0)
+        {
+            return CommandResult.Fail(Usage);
+        }
+
+        if (waitMs < 0)
+        {
+            waitMs = names.Count > 1 || names[0].Equals("all", StringComparison.OrdinalIgnoreCase)
+                ? MultiWaitMs
+                : DefaultWaitMs;
+        }
+
         List<ServerProfile>? profiles = ProfileManager.LoadProfiles();
 
         // "connect all" — connect to every profile
-        if (args[0].Equals("all", StringComparison.OrdinalIgnoreCase))
+        if (names[0].Equals("all", StringComparison.OrdinalIgnoreCase))
         {
             if (profiles.Count == 0)
             {
                 return CommandResult.Fail("No profiles configured.");
             }
 
-            return ConnectMultiple(profiles);
+            return ConnectMultiple(profiles, waitMs);
         }
 
         // Single or multiple profile names
         var targetProfiles = new List<ServerProfile>();
         var notFound = new List<string>();
 
-        foreach (string name in args)
+        foreach (string name in names)
         {
             ServerProfile? p = ProfileManager.FindProfile(profiles, name);
             if (p != null)
@@ -63,55 +106,161 @@ public sealed class ConnectCommand : ICommand
                 $"No profiles found for: {string.Join(", ", notFound)}. Use 'profile list'.");
         }
 
-        CommandResult result = ConnectMultiple(targetProfiles);
+        CommandResult result = ConnectMultiple(targetProfiles, waitMs);
         if (notFound.Count > 0)
         {
-            result = CommandResult.Ok(
-                result.Message + $"\n⚠ Not found: {string.Join(", ", notFound)}",
-                result.Data);
+            string note = $"\n⚠ Not found: {string.Join(", ", notFound)}";
+            result = result.Success
+                ? CommandResult.Ok(result.Message + note, result.Data)
+                : CommandResult.Fail(result.Message + note, data: result.Data);
         }
 
         return result;
     }
 
-    private CommandResult ConnectMultiple(List<ServerProfile> profiles)
+    private CommandResult ConnectMultiple(List<ServerProfile> profiles, int waitMs)
     {
-        var results = new List<object>();
-        int initiated = 0;
+        var initiated = new List<(ServerProfile Profile, CoreConnection Conn)>();
+        var failed = new List<ServerProfile>();
 
         foreach (ServerProfile profile in profiles)
         {
             CoreConnection? conn = _manager.Connect(profile);
             if (conn != null)
             {
-                initiated++;
-                results.Add(new
-                {
-                    profile.Name,
-                    profile.Address,
-                    profile.Port,
-                    Exchange = profile.Exchange.ToString(),
-                    Status = "connecting"
-                });
+                initiated.Add((profile, conn));
             }
             else
             {
-                results.Add(new
-                {
-                    profile.Name,
-                    profile.Address,
-                    profile.Port,
-                    Exchange = profile.Exchange.ToString(),
-                    Status = "FAILED"
-                });
+                failed.Add(profile);
             }
         }
 
-        string? msg = initiated == 1
-            ? $"Connecting to {profiles[0]}..."
-            : $"Initiated {initiated}/{profiles.Count} connection(s).";
+        // Wait for the link to become usable. Without this, a caller on a slower
+        // platform (Windows) loses the race and every follow-up call answers
+        // "Connection '<name>' is not connected." while the handshake is still in flight.
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        if (waitMs > 0 && initiated.Count > 0)
+        {
+            while (sw.ElapsedMilliseconds < waitMs)
+            {
+                bool allUp = true;
+                foreach ((ServerProfile _, CoreConnection conn) in initiated)
+                {
+                    if (!conn.IsConnected) { allUp = false; break; }
+                }
 
-        return CommandResult.Ok(msg, results.Count == 1 ? null : results);
+                if (allUp) break;
+                System.Threading.Thread.Sleep(25);
+            }
+        }
+
+        long elapsed = sw.ElapsedMilliseconds;
+
+        // Link up is not data-ready: the first core-status snapshot can arrive a
+        // few hundred ms later. Wait for it inside the same deadline so a scripted
+        // connect is followed by a status call that actually has data.
+        bool dataPending = false;
+        if (waitMs > 0 && initiated.Count > 0)
+        {
+            int dataBudget = (int)Math.Min(Math.Max(waitMs - elapsed, 0), 3000);
+            if (dataBudget > 0)
+            {
+                long dataStart = sw.ElapsedMilliseconds;
+                while (sw.ElapsedMilliseconds - dataStart < dataBudget)
+                {
+                    bool allHaveStatus = true;
+                    foreach ((ServerProfile _, CoreConnection conn) in initiated)
+                    {
+                        if (conn.IsConnected && conn.CoreStatusStore.GetStatus() == null) { allHaveStatus = false; break; }
+                    }
+
+                    if (allHaveStatus) break;
+                    System.Threading.Thread.Sleep(25);
+                }
+
+                foreach ((ServerProfile _, CoreConnection conn) in initiated)
+                {
+                    if (conn.IsConnected && conn.CoreStatusStore.GetStatus() == null) dataPending = true;
+                }
+
+                elapsed = sw.ElapsedMilliseconds;
+            }
+        }
+        var results = new List<object>();
+        var timedOut = new List<string>();
+
+        foreach ((ServerProfile profile, CoreConnection conn) in initiated)
+        {
+            bool up = conn.IsConnected;
+            if (!up) timedOut.Add(profile.Name);
+            results.Add(new
+            {
+                profile.Name,
+                profile.Address,
+                profile.Port,
+                Exchange = profile.Exchange.ToString(),
+                Status = up ? "connected" : (waitMs > 0 ? "timeout" : "connecting"),
+                DataReady = up && conn.CoreStatusStore.GetStatus() != null,
+                ElapsedMs = elapsed
+            });
+        }
+
+        foreach (ServerProfile profile in failed)
+        {
+            results.Add(new
+            {
+                profile.Name,
+                profile.Address,
+                profile.Port,
+                Exchange = profile.Exchange.ToString(),
+                Status = "FAILED",
+                ElapsedMs = elapsed
+            });
+        }
+
+        object? data = results.Count == 1 ? null : results;
+
+        if (timedOut.Count > 0 || failed.Count > 0)
+        {
+            // Do not leave a half-open connection behind: the manager would keep
+            // retrying in the background with nobody watching the outcome.
+            foreach ((ServerProfile profile, CoreConnection conn) in initiated)
+            {
+                if (!conn.IsConnected)
+                {
+                    try { _manager.Disconnect(profile.Name); } catch { /* best effort */ }
+                }
+            }
+
+            var parts = new List<string>();
+            if (timedOut.Count > 0)
+            {
+                parts.Add($"no connection established within {waitMs} ms for: {string.Join(", ", timedOut)}. " +
+                          "Check the address/relay and the core log, then retry or use --wait <ms>.");
+            }
+            if (failed.Count > 0)
+            {
+                parts.Add($"could not start: {string.Join(", ", failed.ConvertAll(p => p.Name))}");
+            }
+
+            return CommandResult.Fail(string.Join(" | ", parts), data: data);
+        }
+
+        if (initiated.Count == 0)
+        {
+            return CommandResult.Fail("No connections could be started.", data: data);
+        }
+
+        string okMsg = initiated.Count == 1
+            ? $"Connected to {initiated[0].Profile.Name} in {elapsed} ms."
+            : $"Connected {initiated.Count}/{profiles.Count} in {elapsed} ms.";
+        if (dataPending)
+        {
+            okMsg += " Link is up; the first core-status snapshot has not arrived yet (data readiness pending).";
+        }
+
+        return CommandResult.Ok(okMsg, initiated.Count == 1 ? null : data);
     }
 }
 

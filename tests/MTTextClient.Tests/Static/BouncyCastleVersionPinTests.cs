@@ -23,24 +23,27 @@ namespace MTTextClient.Tests.Static;
 ///   1. The assembly is reachable from the test process — i.e. the
 ///      explicit NuGet PackageReference caused the DLL to be copied
 ///      into the consumer's bin.
-///   2. The loaded version is exactly the one we expect (2.0.0).
+///   2. The loaded package version is exactly the one we expect (2.7.0).
+///      BouncyCastle keeps its assembly identity at 2.0.0.0 across 2.x
+///      releases, so the package version is read from
+///      <see cref="AssemblyInformationalVersionAttribute"/>, not
+///      <see cref="AssemblyName.Version"/>.
 ///   3. The on-disk DLL agrees with the loaded one (no shadow-copy drift).
 ///
-/// If a future iteration bumps the pin to a patched 2.x to clear the
-/// NU1902 advisories the plan §12.1 acknowledges, update
-/// <see cref="ExpectedVersion"/> in the same commit.
+/// If a future iteration bumps the pin to a patched 2.x to clear a
+/// NU1902 advisory, update <see cref="ExpectedVersionShort"/> in the same
+/// commit.
 /// </summary>
 [Trait("Category", TraitCategories.Static)]
 public sealed class BouncyCastleVersionPinTests
 {
     /// <summary>
-    /// The exact version pinned by <c>MTTextClient.csproj</c>. Update
-    /// in lockstep with the PackageReference.
+    /// The exact package version pinned by <c>MTTextClient.csproj</c>. The
+    /// assembly identity stays at 2.0.0.0 on purpose (BouncyCastle keeps it
+    /// stable across the 2.x line); the package version lives in
+    /// <see cref="AssemblyInformationalVersionAttribute"/>.
     /// </summary>
-    public const string ExpectedVersion = "2.0.0.0";
-
-    /// <summary>Short form used by the on-disk file lookup.</summary>
-    public const string ExpectedVersionShort = "2.0.0";
+    public const string ExpectedVersionShort = "2.7.0";
 
     [Fact]
     public void BouncyCastleAssembly_IsLoadable_FromTestProcess()
@@ -57,9 +60,11 @@ public sealed class BouncyCastleVersionPinTests
     {
         Assembly? bc = TryLoad();
         bc.Should().NotBeNull();
-        Version? actual = bc!.GetName().Version;
-        actual.Should().NotBeNull();
-        actual!.ToString().Should().Be(ExpectedVersion,
+        string? informational = bc!.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        informational.Should().NotBeNullOrWhiteSpace(
+            because: "the pinned package carries its package version here even though AssemblyVersion stays 2.0.0.0");
+        string loadedPackage = informational!.Split('+')[0];
+        loadedPackage.Should().Be(ExpectedVersionShort,
             because: $"the explicit NuGet pin in MTTextClient.csproj is {ExpectedVersionShort}; " +
                      "any drift means transitive resolution overrode the pin.");
     }
@@ -77,7 +82,12 @@ public sealed class BouncyCastleVersionPinTests
             because: $"the pin must produce {mainBinDll} after build");
 
         AssemblyName diskName = AssemblyName.GetAssemblyName(mainBinDll);
-        diskName.Version!.ToString().Should().Be(ExpectedVersion,
+        diskName.Version.Should().NotBeNull();
+        string? productVersion = System.Diagnostics.FileVersionInfo
+            .GetVersionInfo(mainBinDll).ProductVersion;
+        productVersion.Should().NotBeNullOrWhiteSpace(
+            because: "the file copied into bin/ must carry a package product version");
+        productVersion!.Split('+')[0].Should().Be(ExpectedVersionShort,
             because: "the file copied into bin/ must match the pin");
     }
 

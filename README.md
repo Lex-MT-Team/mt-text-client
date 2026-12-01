@@ -1,8 +1,8 @@
 # MTTextClient
 
-A text-first interface and [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for [MoonTrader](https://moontrader.com) Core. Connects to one or more MTCore instances over encrypted UDP and exposes **258 MCP tools** across 30+ domains — covering algorithm lifecycle, order execution, market data streaming, fleet management, monitoring, and more.
+A text-first interface and [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for [MoonTrader](https://moontrader.com) Core. Connects to one or more MTCore instances over encrypted UDP and exposes **278 MCP tools** across 30+ domains — covering algorithm lifecycle, order execution, market data streaming, fleet management, monitoring, and more.
 
-Built in C# / .NET 8.0. ~24,000 lines of code. Zero external service dependencies.
+Built in C# / .NET 8.0. ~32,500 lines of production C#. Zero external service dependencies.
 
 ## Architecture
 
@@ -29,10 +29,20 @@ MTTextClient communicates with MTCore over [LiteNetLib](https://github.com/Reven
 
 - [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (or later)
 - Python 3.9+ for verified vendor restoration on every build host.
-- `MTShared.dll` and `LiteNetLib.dll` are restored automatically from the public
-  MoonTrader CDN for the selected OS and architecture, pinned to MTCore
-  **0.7.25589**. See [`lib/README.md`](lib/README.md) for supported targets,
-  Windows archive-reader prerequisites, offline use, and version upgrades.
+- `MTShared.dll` and `LiteNetLib.dll` are resolved from the committed,
+  hash-verified `lib/<rid>/` pair or restored from the public MoonTrader CDN
+  when the pinned archives are available, for the selected OS and architecture,
+  pinned to MTCore **0.7.26262**. See [`lib/README.md`](lib/README.md) for
+  supported targets, Windows archive-reader prerequisites, offline use, and
+  version upgrades.
+
+## Optional diagnostic companion
+
+The read-only `MTDiag.Companion` listener is configured separately from MTCore
+and uses an explicit diagnostic port for an existing saved profile. Its
+configuration, supported platforms, self-contained deployment distinction, and
+operator-controlled lifecycle are described in
+[the companion operator guide](docs/mtdiag-companion.md).
 
 ## Quick Start
 
@@ -171,7 +181,13 @@ orders positions @eu_west_staging
 
 Fleet commands operate across all connected servers simultaneously.
 
-## MCP Tools — Complete Reference (258 tools)
+Per-tool confirmation and preview contracts: [docs/tool-contracts.md](docs/tool-contracts.md).
+
+## MCP Tools — Curated Guide
+
+The sections below are a curated guide to 204 commonly used tools. The complete
+278-tool catalogue, including the 13 read-only diagnostic tools and advanced
+fleet/monitoring tools, is the generated registry table below.
 
 ### Connection & Server (4 tools)
 
@@ -671,7 +687,7 @@ MTTextClient/
 │   ├── BuyApiLimitCommand.cs     #   Buy limit queries
 │   └── HelpCommand.cs            #   Help text
 ├── MCP/                          # MCP server implementation
-│   ├── McpServer.cs              #   JSON-RPC stdio server (258 tools)
+│   ├── McpServer.cs              #   JSON-RPC stdio server (278 tools)
 │   └── EventStreaming.cs         #   SSE + UDP event bridge
 ├── Monitoring/                   # Real-time core monitoring
 │   ├── MonitorBuffer.cs          #   Ring buffer for status snapshots
@@ -701,7 +717,7 @@ python3 -m http.server 9090 -d web
 
 ### Features
 
-- Auto-discovers all 258 MCP tools from the running server
+- Auto-discovers all 278 MCP tools from the running server
 - Categorized tool guide with architecture diagram
 - Server profile management (connect, disconnect, switch active)
 - Execute any tool with form-based parameter input
@@ -807,7 +823,7 @@ mt> algos stop-all --confirm        # proceeds
 
 ```bash
 dotnet build -c Release
-# expect: Build succeeded.  0 Warning(s)  0 Error(s)
+# expect: Build succeeded. 0 Error(s); warning count varies by SDK.
 ```
 
 ### 2. MCP `tools/list` enumeration
@@ -819,7 +835,7 @@ Confirms the server is reachable and publishes the expected tool surface:
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"1.0"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}' | dotnet run -- --mcp 2>/dev/null | grep -o '"name":"mt_[^"]*"' | sort -u | wc -l
-# expect: 258
+# expect: 278
 ```
 
 Or via the SSE bridge:
@@ -830,27 +846,33 @@ curl -sS -N http://localhost:8585/sse &  # opens the event stream
 curl -sS -X POST http://localhost:8585/messages -H 'Content-Type: application/json'   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq '.result.tools | length'
 ```
 
-### 3. Web dashboard sanity sweep
+### 3. Web dashboard
 
-Open `web/index.html` against a running SSE proxy. The dashboard auto-runs a
-read-only sweep across all 258 tools and prints pass/fail counts in the top
-bar. A clean run on a connected profile reports:
+Open `web/index.html` against a running SSE proxy. The dashboard initializes,
+lists all tools, displays the tool count in the top bar, and calls `mt_status`
+to populate the profile selector. It does not run an automatic tool sweep; use
+the smoke test below for a real read-only check.
 
-* All 258 tools reachable
-* 0 schema-validation errors
-* All confirm-gated destructive tools refuse calls without `confirm:true`
+### 4. Live MCP smoke test
 
-### 4. Single-tool invocation from the shell
+`scripts/mcp_smoke.py` spawns the client in MCP mode, performs the JSON-RPC
+handshake, lists the tools, and calls a fixed set of read-only tools against the
+connected profile:
+
+```bash
+python3 scripts/mcp_smoke.py bin/Release/net8.0/MTTextClient --profile <profile>
+```
+
+### 5. Single-tool invocation from the shell
 
 For quick checks without a client:
 
 ```bash
 dotnet run -- status                          # connection state across all profiles
 dotnet run -- algos list @my_core             # one profile
-dotnet run -- mt_metrics_get | grep tools_total
 ```
 
-### 5. Schema-required enforcement
+### 6. Schema-required enforcement
 
 The MCP gateway enforces `inputSchema.required` server-side and rejects
 requests with a JSON-RPC `-32602` error naming the missing field:
@@ -894,25 +916,25 @@ MIT — see [LICENSE](LICENSE).
 |------|-------------|---------------|---------|
 | `mt_events_poll` | Poll buffered events (algo state changes, connection events, errors). Returns events since 'since_seq' (or last N if omitted). Use 'current_seq' from response as next 'since_seq'. | — | — |
 | `mt_events_status` | Show event stream status — current sequence number, SSE server port, URLs. | — | — |
-| `mt_config_import_algos` | Import algorithms from algorithms.config JSON (native MTCore format). Bypasses V2 text parsing. | — | — |
-| `mt_core_restart` | Restart the trading core server (requires --confirm) | `confirm` | ✓ |
+| `mt_config_import_algos` | Import algorithms from algorithms.config JSON (native MTCore format). Bypasses V2 text parsing. | `path` | — |
+| `mt_core_restart` | Restart the trading core server (requires --confirm). Recovery is observed for --wait seconds (default 12, max 120); a timeout means 'recovery not observed yet', not 'the core crashed'. | `confirm` | ✓ |
 | `mt_core_restart_update` | Restart the core with software update (requires --confirm) | `confirm` | ✓ |
 | `mt_core_clear_orders` | Restart core and clear orders cache (requires --confirm) | `confirm` | ✓ |
 | `mt_core_clear_archive` | Restart core and clear archive data (requires --confirm) | `confirm` | ✓ |
 | `mt_core_advanced_restart` | Composite restart that combines update behaviour with cache-clearing in one cycle. Mirrors vendor BotClient's CommandAdvancedRestart (single CORE_ADVANCED_RESTART payload carrying a CoreServiceCommand HashSet). Use when a feed wedge AND archive staleness need to be cleared in one operator action — saves two separate restart cycles. Requires --confirm. | `confirm` | ✓ |
 | `mt_orders_close_by_tpsl` | Close a position using TPSL mechanism (requires --confirm). The order_type argument (MARKET\|LIMIT) selects whether the closing leg is filled at market (default) or as a LIMIT order at the last price. | `symbol`, `confirm` | ✓ |
-| `mt_orders_reset_tpsl` | Reset TP/SL settings on a position (requires --confirm) | `symbol`, `confirm` | ✓ |
+| `mt_orders_reset_tpsl` | Clear BOTH take-profit and stop-loss on a position (requires confirm=true). Returns the affected position and the observed remaining legs. When the TPSL book cannot be read back in this session the result is explicitly acknowledgement-only, not confirmed removal. | `symbol`, `confirm` | ✓ |
 | `mt_orders_update_tpsl` | Update Take-Profit / Stop-Loss on an active order or open position. Identifies the position by symbol + side + market + position_side. Pass take_profit_percent and/or stop_loss_percent as positive percentages from entry; omit to leave that side disabled. trailing_spread (optional) attaches a trailing stop on the SL leg. Requires confirm=true — this mutates open position state. | `symbol`, `side`, `confirm` | ✓ |
 | `mt_tpsl_join` | Join multiple TPSL (Take Profit / Stop Loss) positions into a single position. Requires an active TPSL subscription and at least 2 valid tpsl_ids (see mt_tpsl_list). Requires confirm=true. | `tpsl_ids`, `confirm` | ✓ |
-| `mt_tpsl_split` | Split a TPSL (Take Profit / Stop Loss) position into two halves. Requires an active TPSL subscription and a valid tpsl_id (see mt_tpsl_list). Requires confirm=true. | `tpsl_id`, `confirm` | ✓ |
+| `mt_tpsl_split` | Split a TPSL (Take Profit / Stop Loss) position into two halves. WITHHELD on Core builds that are not on the proven-safe list: on the tested build this request deletes the TPSL entry without creating protected parts, so the position is left with no take-profit and no stop-loss. The call returns protection_unsafe and sends nothing. Requires an active TPSL subscription and a valid tpsl_id (see mt_tpsl_list). Requires confirm=true. | `tpsl_id`, `confirm` | ✓ |
 | `mt_tpsl_cancel_many` | Cancel multiple TPSL positions by ID. Loops the existing single-item cancel wire method; per-ID results are returned in the response so a single bad ID doesn't abort the rest. Auto-primes the TPSL cache so per-ID lookups find the full vendor payload (server binds by full identity tuple, not just id). Requires confirm=true. | `tpsl_ids`, `confirm` | ✓ |
-| `mt_tpsl_split_many` | Split multiple TPSL positions, one wire call per ID. Per-ID results returned. Auto-primes the TPSL cache so per-ID lookups carry the full vendor payload (prevents silent split-rejection on cold connections). Requires confirm=true. | `tpsl_ids`, `confirm` | ✓ |
+| `mt_tpsl_split_many` | Split multiple TPSL positions, one wire call per ID, with one outcome per input (duplicate IDs are dispatched once). WITHHELD as a whole on Core builds that are not on the proven-safe list — nothing is sent and the call returns protection_unsafe, because on the tested build a split deletes protection without creating parts. Requires confirm=true. | `tpsl_ids`, `confirm` | ✓ |
 | `mt_tpsl_panic` | Immediately MARKET-close the position underlying the named TPSL. Looks the TPSL up in the local store (requires an active TPSL subscription) and routes through ClosePositionByTPSL with OrderType=MARKET. Requires confirm=true. | `tpsl_id`, `confirm` | ✓ |
 | `mt_tpsl_panic_many` | Bulk panic-close: MARKET-close each named TPSL's underlying position. Loop wrapper with per-ID results. Auto-primes the TPSL cache so per-ID lookups resolve. Requires confirm=true. | `tpsl_ids`, `confirm` | ✓ |
 | `mt_funding_request` | Request funding account balances (fire-and-forget) | — | — |
 | `mt_buylimit_request` | Check buy API rate limit for given amount | `amount` | — |
-| `mt_watchdog_status` | [PLACEHOLDER — NOT AVAILABLE] Intended to query a watchdog's per-core status map (monitored cores, addresses, statuses). status: placeholder — not operational in the current deployment. Requires a watchdog-mode MTCore instance and a client-side watchdog connection that is not yet implemented in this build. Calling this tool returns an 'unknown_tool' error. See docs/watchdog-integration.md for the planned design. | — | — |
-| `mt_watchdog_token_update` | [PLACEHOLDER — NOT AVAILABLE] Intended to update the watchdog client token used to authenticate against a watchdog session. status: placeholder — not operational in the current deployment. Requires a watchdog-mode MTCore instance and a client-side watchdog connection that is not yet implemented in this build. Calling this tool returns an 'unknown_tool' error. See docs/watchdog-integration.md for the planned design. | `token`, `confirm` | ✓ |
+| `mt_watchdog_status` | [PLACEHOLDER — NOT AVAILABLE] Intended to query a watchdog's per-core status map (monitored cores, addresses, statuses). status: placeholder — not operational in the current deployment. Requires a watchdog-mode MTCore instance and a client-side watchdog connection that is not yet implemented in this build. Calling this tool returns isError=true with code 'not_implemented'. See docs/watchdog-integration.md for the planned design. | — | — |
+| `mt_watchdog_token_update` | [PLACEHOLDER — NOT AVAILABLE] Intended to update the watchdog client token used to authenticate against a watchdog session. status: placeholder — not operational in the current deployment. Requires a watchdog-mode MTCore instance and a client-side watchdog connection that is not yet implemented in this build. Calling this tool returns isError=true with code 'not_implemented'. See docs/watchdog-integration.md for the planned design. | `token`, `confirm` | ✓ |
 | `mt_metrics_get` | Get Prometheus-compatible metrics for tool calls, errors, events, and connections | — | — |
 | `mt_rate_status` | Return sliding-window rate limit status per category (orders/market/account). Shows limit, used, and remaining capacity within the current window. | — | — |
 | `mt_vault_store_profile` | Store an exchange API profile (api_key + api_secret) in HashiCorp Vault. Credentials are stored securely and never written to disk. | `name`, `api_key`, `api_secret` | — |
@@ -941,14 +963,28 @@ MIT — see [LICENSE](LICENSE).
 | `mt_account_summary` | Get account summary | — | — |
 | `mt_core_status` | Get core server status (CPU, memory, latency) | — | — |
 | `mt_core_license` | Get license info | — | — |
+| `mt_core_readiness` | Per-domain data readiness for the current connection generation: phase (ready/empty/syncing/stale/unknown), last update and item count. 'Connected' is transport state; a fresh zero-row snapshot is empty, a request without data is syncing, and a domain with no request and no data is unknown. | — | — |
 | `mt_core_health` | Get server health assessment | — | — |
 | `mt_core_dashboard` | Get multi-server dashboard | — | — |
+| `mt_diag_capabilities` | Get the configured diagnostic companion capabilities | `profile` | — |
+| `mt_diag_health` | Get a read-only diagnostic companion health observation | `profile` | — |
+| `mt_diag_logs` | Read a bounded set of diagnostic companion log entries | `profile`, `lines` | — |
+| `mt_diag_guardian_status` | Get the diagnostic companion Guardian status | `profile` | — |
+| `mt_diag_guardian_events` | Read a bounded set of diagnostic companion Guardian events | `profile`, `lines` | — |
+| `mt_diag_fleet_collect` | Collect one bounded read-only diagnostic operation for an explicit saved-profile list | `profiles`, `operation` | — |
+| `mt_diag_history_page` | Read or replay one retained-history page; continue until has_more=false and inspect coverage gaps. No total history depth cap. | `profile`, `source`, `since`, `until`, `query_id` | — |
+| `mt_diag_history_close` | Release a history cursor using its original query binding | `profile`, `source`, `since`, `until`, `query_id` | — |
+| `mt_diag_history_fleet` | Read one bounded page per explicit profile. Persist each returned cursor and next_sequence; repeat until every retained window is exhausted. Page success does not mean complete historical coverage. | `requests` | — |
+| `mt_diag_investigation_start` | Start a finite diagnostic evidence session for one saved profile | `profile`, `ttl_seconds`, `event_types` | — |
+| `mt_diag_investigation_collect` | Collect a bounded portable diagnostic evidence bundle | `profile` | — |
+| `mt_diag_investigation_export` | Return the current sanitized evidence from one finite session | `session_id` | — |
+| `mt_diag_investigation_stop` | Stop one finite diagnostic evidence session | `session_id` | — |
 | `mt_exchange_summary` | Get exchange info summary | — | — |
 | `mt_exchange_pairs` | List trade pairs | — | — |
 | `mt_exchange_search` | Search trade pairs | `query` | — |
-| `mt_exchange_pair_detail` | Get detailed info for a specific trade pair | `symbol` | — |
-| `mt_exchange_ticker24` | Get 24h ticker price statistics for a symbol. Returns price change, high/low, volume, trade count. market_type FUTURES or SPOT (default: exchange-dependent). | `symbol` | — |
-| `mt_exchange_klines` | Get candlestick/kline data for a symbol. Returns OHLCV data. market (FUTURES\|SPOT) lets you force the market type when a symbol exists on both; without it, the server falls back to its exchange-info pair cache and may pick the wrong one (e.g. BTCUSDT routes to SPOT on Binance unless overridden). | `symbol` | — |
+| `mt_exchange_pair_detail` | Get detailed info for a trade pair. market_type selects the market explicitly; without it, FUTURES is preferred when the symbol exists on several markets. | `symbol` | — |
+| `mt_exchange_ticker24` | Get 24h ticker price statistics for a symbol. Returns price change, high/low, volume, trade count. market_type FUTURES or SPOT; when omitted, FUTURES is preferred for symbols on several markets. | `symbol` | — |
+| `mt_exchange_klines` | Get candlestick/kline data for a symbol. Returns OHLCV data. market (FUTURES\|SPOT) lets you force the market type when a symbol exists on both; without it, the server uses its exchange-info pair cache and prefers FUTURES when the symbol exists on several markets. | `symbol` | — |
 | `mt_exchange_trades` | Get recent trades for a symbol from the exchange. | `symbol` | — |
 | `mt_exchange_funding_rate` | Get the funding-rate fields for a symbol (last funding rate/time, next funding rate/time, mark price, last price). Read-only; no confirm. Returns whatever the symbol's live-markets cache currently holds, with up to a few seconds of warm-up after first subscription. | `symbol` | — |
 | `mt_exchange_leverage_info` | Get configured/effective leverage, max leverage, and risk-limit data for a symbol from MTCore's LeverageInfoUpdateData cache. Read-only; no confirm. Does not require an open position, but the cache must have observed a core leverage refresh in this mt-text-client session. | `symbol` | — |
@@ -1067,7 +1103,7 @@ MIT — see [LICENSE](LICENSE).
 | `mt_reports_csv_inline` | Same filters as mt_reports_query but returns a CSV string in the response body (no file written).  Useful when the agent wants to feed CSV directly into another tool without round-tripping through the filesystem. | — | — |
 | `mt_reports_cancel` | Cancel a query by request_id. The underlying report-query call is currently synchronous (~30s wire time), so cancellation cannot interrupt an in-flight request — this tool acknowledges and records the cancellation intent so the caller can observe it. | `request_id` | — |
 | `mt_reports_status` | Look up a query by request_id and return its status, filter summary, latency, row_count, and end state.  Returns a structured 'not_found' envelope when the request_id is unknown. | `request_id` | — |
-| `mt_fleet_autostops` | Query auto-stop configuration across ALL connected servers. Shows which servers have balance/report filters configured. | — | — |
+| `mt_fleet_autostops` | Auto-stop filters per profile: configured vs running counts, filter kind and data freshness. Unread profiles report unknown, not zero. The same typed view backs the per-profile command. | — | — |
 | `mt_fleet_blacklist` | Query blacklist configuration across ALL connected servers. Shows market/quote/symbol filter counts per server. | — | — |
 | `mt_fleet_perf` | Query trading performance subscription status across ALL connected servers. Shows entry counts and subscription state per server. | — | — |
 | `mt_fleet_reports` | Query trade reports across ALL connected servers with per-server P&L breakdown. Shows trades, PnL, fees, win rate, volume per server with fleet totals. | — | — |
@@ -1096,6 +1132,7 @@ MIT — see [LICENSE](LICENSE).
 | `mt_marketdata_ticker` | View ticker data (last price, 24h volume, OHLC) for a symbol or for all symbols on a market. Two modes:  - symbol=BTCUSDT  → per-symbol one-shot via ticker24; ALWAYS returns fresh data without subscription (uses the same wire path as mt_exchange_ticker24).  This is the path that works on every vendor build, including BYBIT bench where the bulk SUBSCRIBE_TICKER stream does not push frames.  - no symbol      → bulk cache-read for ALL symbols on the requested market type; auto-primes the cache with a transient subscribe if cold. Returns a clear FAIL response (isError=true) when the bulk subscribe yields no data within the wire timeout. | — | — |
 | `mt_marketdata_ticker_subscribe` | Subscribe to real-time ticker updates for ALL symbols on a market. | — | — |
 | `mt_marketdata_ticker_unsubscribe` | Unsubscribe from ticker feed. | — | — |
+| `mt_subscriptions_status` | Show every subscription this connection holds: phase (requested / streaming / not subscribed), the id the SDK allocated, the last event time and the cached count. A requested feed with no data is a quiet feed, not an empty result. | — | — |
 | `mt_alerts_list` | List active price alerts with conditions and status. | — | — |
 | `mt_alerts_subscribe` | Subscribe to real-time alert updates (new, modified, deleted alerts). | — | — |
 | `mt_alerts_unsubscribe` | Unsubscribe from alert updates. | — | — |
@@ -1156,6 +1193,6 @@ MIT — see [LICENSE](LICENSE).
 | `mt_folders_edit` | Rename a folder.  Renames the entry in folders.json AND cascades the rename to every profile currently in that folder (profiles.json is rewritten). | `old_name`, `new_name`, `confirm` | ✓ |
 | `mt_folders_delete` | Delete a folder from folders.json.  WARNING: if any profiles are still in this folder they become ORPHAN (their Folder field still references the now-deleted name).  Use mt_profiles_move to re-bind them first. | `name`, `confirm` | ✓ |
 
-_Total: 263 tools._
+_Total: 278 tools._
 
 <!-- END AUTOGENERATED REGISTRY TABLE -->

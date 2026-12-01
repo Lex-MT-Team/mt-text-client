@@ -600,6 +600,130 @@ public sealed class AccountStore
         return list;
     }
 
+    /// <summary>
+    /// Normalised margin view for one asset. Used/occupied comes from the sum of
+    /// open position margins when the core reports them — the same figure the
+    /// venue calls used margin — instead of a balance row's lockedAmount, which
+    /// a unified account can report under a SPOT market. When no position margin
+    /// is known the raw locked amount is reported and flagged as unsplit, so a
+    /// dashboard never presents a guessed split as authoritative.
+    /// </summary>
+    public MarginSnapshot? GetMarginSummary(string asset = "USDT")
+    {
+        var rows = new List<BalanceSnapshot>();
+        foreach (BalanceSnapshot b in _balances.Values)
+        {
+            if (b.Asset.Equals(asset, StringComparison.OrdinalIgnoreCase))
+            {
+                rows.Add(b);
+            }
+        }
+        rows.Sort((a, b) => b.Total.CompareTo(a.Total));
+        if (rows.Count == 0)
+        {
+            return null;
+        }
+
+        // Prefer the market-specific row over a SPOT row for the same asset: a
+        // non-unified account reports both, and the futures row is the one whose
+        // locked amount belongs to the margin question.
+        BalanceSnapshot? balance = null;
+        foreach (BalanceSnapshot row in rows)
+        {
+            if (row.MarketType != MarketType.SPOT && row.MarketType != MarketType.UNKNOWN)
+            {
+                balance = row;
+                break;
+            }
+        }
+        balance ??= rows[0];
+
+        IReadOnlyList<PositionSnapshot> open = GetPositions(openOnly: true);
+        var marginPositions = new List<PositionSnapshot>();
+        // Position margins carry no asset on this wire revision and the row
+        // market alone cannot attribute them: a DELIVERY row can be
+        // coin-margined, and USDC FUTURES margin is not USDT. Count only the
+        // case the wire lets us prove: USDT-margined FUTURES positions on a
+        // USDT balance (a FUTURES row, or the SPOT-labelled row of a unified
+        // account, which is the issue #43 case). Everything else reports the
+        // core's locked amount as unsplit instead of guessing.
+        bool usdtFutures = string.Equals(balance.Asset, "USDT", StringComparison.OrdinalIgnoreCase)
+            && (balance.MarketType == MarketType.FUTURES || balance.MarketType == MarketType.SPOT);
+        if (usdtFutures)
+        {
+            foreach (PositionSnapshot p in open)
+            {
+                string? quote = QuoteOf(p.Symbol);
+                if (p.Margin > 0 && p.MarketType == MarketType.FUTURES &&
+                    string.Equals(quote, balance.Asset, StringComparison.OrdinalIgnoreCase))
+                {
+                    marginPositions.Add(p);
+                }
+            }
+        }
+
+        double positionMargin = 0;
+        foreach (PositionSnapshot p in marginPositions)
+        {
+            positionMargin += (double)p.Margin;
+        }
+
+        double locked = balance?.Locked ?? 0;
+        double used;
+        string source;
+        bool split;
+        if (marginPositions.Count > 0)
+        {
+            used = positionMargin;
+            source = "positions.margin";
+            split = true;
+        }
+        else if (locked > 0)
+        {
+            used = locked;
+            source = "balance.locked";
+            split = false;
+        }
+        else
+        {
+            // No position margin and no locked amount: there is nothing to
+            // split, so do not present the zero as a confirmed margin view.
+            used = 0;
+            source = "positions.margin";
+            split = false;
+        }
+
+        var markets = new List<MarketType>();
+        foreach (BalanceSnapshot row in rows)
+        {
+            if (!markets.Contains(row.MarketType))
+            {
+                markets.Add(row.MarketType);
+            }
+        }
+
+        MarketType market = marginPositions.Count > 0
+            ? marginPositions[0].MarketType
+            : balance?.MarketType ?? MarketType.UNKNOWN;
+
+        return new MarginSnapshot
+        {
+            Asset = balance?.Asset ?? asset.ToUpperInvariant(),
+            Market = market,
+            Total = balance?.Total ?? 0,
+            Used = used,
+            Available = Math.Max(0, (balance?.Total ?? 0) - used),
+            LockedRaw = locked,
+            UsedSource = source,
+            SplitAvailable = split,
+            // The count matches the positions whose margin is in Used; a
+            // mixed book must not report more positions than the figure covers.
+            OpenPositionCount = marginPositions.Count,
+            BalanceMarkets = markets,
+            Timestamp = DateTime.UtcNow,
+        };
+    }
+
     /// <summary>Get total estimated balance in USDT.</summary>
     public double GetTotalBalanceUSDT()
     {
@@ -766,6 +890,23 @@ public sealed class AccountStore
         }
     }
 
+    /// <summary>
+    /// The quote asset of a linear symbol (BTCUSDT -> USDT). Coin-margined
+    /// symbols such as BTCUSD_PERP end in USD and are deliberately not treated
+    /// as USDT margin.
+    /// </summary>
+    private static string? QuoteOf(string symbol)
+    {
+        foreach (string quote in new[] { "USDT", "USDC", "BUSD" })
+        {
+            if (symbol.EndsWith(quote, StringComparison.OrdinalIgnoreCase))
+            {
+                return quote;
+            }
+        }
+        return null;
+    }
+
     private static bool IsActiveOrderStatus(OrderStatus status) =>
         status is OrderStatus.NEW or OrderStatus.PARTIALLY_FILLED;
 
@@ -824,6 +965,25 @@ public sealed class BalanceSnapshot
     public double EstimationUSDT { get; init; }
     public bool IsDust { get; init; }
     public bool IsTransferable { get; init; }
+    public DateTime Timestamp { get; init; }
+}
+
+public sealed class MarginSnapshot
+{
+    public string Asset { get; init; } = "";
+    public MarketType Market { get; init; }
+    public double Total { get; init; }
+    public double Used { get; init; }
+    public double Available { get; init; }
+    /// <summary>The balance row's own lockedAmount, kept for comparison.</summary>
+    public double LockedRaw { get; init; }
+    /// <summary><c>positions.margin</c> or <c>balance.locked</c>.</summary>
+    public string UsedSource { get; init; } = "";
+    /// <summary>True when used/available came from position margins, not a
+    /// single locked amount the core reported for one market.</summary>
+    public bool SplitAvailable { get; init; }
+    public int OpenPositionCount { get; init; }
+    public IReadOnlyList<MarketType> BalanceMarkets { get; init; } = Array.Empty<MarketType>();
     public DateTime Timestamp { get; init; }
 }
 

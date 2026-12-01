@@ -53,6 +53,26 @@ public sealed class ProfileSettingsStore
         OnSettingsUpdated?.Invoke();
     }
 
+    /// <summary>
+    /// Resolve a caller-supplied profile name against the canonical name Core
+    /// reported for the connected profile. Core compares profile names
+    /// ordinally, so a case-only variant of the current profile would
+    /// otherwise be answered as a different ("non-current") profile.
+    /// Returns <paramref name="requested"/> unchanged when no name is cached
+    /// or the names genuinely differ (a different profile is Core's call).
+    /// </summary>
+    public string ResolveProfileName(string requested)
+    {
+        if (string.IsNullOrEmpty(requested) || !_hasData || string.IsNullOrEmpty(_profileName))
+        {
+            return requested;
+        }
+
+        return string.Equals(_profileName, requested, StringComparison.OrdinalIgnoreCase)
+            ? _profileName
+            : requested;
+    }
+
     /// <summary>Get a specific setting value.</summary>
     public string? GetValue(string key)
     {

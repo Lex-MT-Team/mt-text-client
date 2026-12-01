@@ -21,6 +21,15 @@
     <None Remove="tools\**" />
     <Content Remove="tools\**" />
     <EmbeddedResource Remove="tools\**" />
+    <Compile Remove="Core\Diagnostics\Companion\**" />
+    <None Remove="Core\Diagnostics\Companion\**" />
+    <Content Remove="Core\Diagnostics\Companion\**" />
+    <EmbeddedResource Remove="Core\Diagnostics\Companion\**" />
+  </ItemGroup>
+
+  <!-- Share the descriptor-checked local reader with private history exports. -->
+  <ItemGroup>
+    <Compile Include="Core\Diagnostics\Companion\CompanionFileAccess.cs" />
   </ItemGroup>
 
   <!-- Vendor references and acquisition are shared in Directory.Build.targets. -->
@@ -57,13 +66,13 @@
          Pinning explicitly here:
            (a) makes NuGet copy the DLL into bin/<config>/net8.0/ on every
                build, regardless of whether a transitive consumer touches it;
-           (b) locks the version to 2.0.0 so a transitive bump can't drift
+           (b) locks the version to 2.7.0 so a transitive bump can't drift
                the cipher implementation underneath us;
            (c) provides a single declaration point so security advisory
                review is concentrated on one line of the manifest.
          The Static test in tests/MTTextClient.Tests/Static/BouncyCastleVersionPinTests.cs
-         asserts the runtime-loaded version matches 2.0.0. -->
-    <PackageReference Include="BouncyCastle.Cryptography" Version="2.0.0" />
+         asserts the runtime-loaded version matches 2.7.0. -->
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
   </ItemGroup>
 
 </Project>

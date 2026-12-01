@@ -27,6 +27,22 @@ public sealed class TPSLStore
     public int Count => _positions.Count;
     public DateTime LastUpdate { get; private set; }
 
+    /// <summary>Sorted identity set of the current book. Two reads with the
+    /// same fingerprint are the only client-side evidence that a segmented
+    /// list has stopped changing; the protocol exposes no last-segment flag.</summary>
+    public string Fingerprint()
+    {
+        var ids = new List<long>(_positions.Keys);
+        ids.Sort();
+        var sb = new System.Text.StringBuilder();
+        for (int i = 0; i < ids.Count; i++)
+        {
+            if (i > 0) { sb.Append(','); }
+            sb.Append(ids[i]);
+        }
+        return sb.ToString();
+    }
+
     public event Action<TPSLPositionSnapshot>? OnPositionUpdated;
 
     /// <summary>

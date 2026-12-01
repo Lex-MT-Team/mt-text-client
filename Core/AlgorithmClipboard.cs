@@ -23,7 +23,7 @@ public static class AlgorithmClipboard
     public const string CurrentSchemaVersion = "v1";
 
     public static readonly string ClipboardDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        HomePaths.UserProfile,
         "mt-clipboard");
 
     public static readonly string ClipboardFile = Path.Combine(ClipboardDir, "algo-clipboard.json");

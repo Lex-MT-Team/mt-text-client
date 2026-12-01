@@ -61,10 +61,11 @@ Out of scope:
 ## Supported versions
 
 Only the latest minor release line receives security fixes. The current
-supported line is `0.9.x`.
+supported line is `0.11.x`; the previous `0.10.x` line receives security fixes
+only until the `0.11.x` tag is published.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.9.x   | :white_check_mark: |
-| 0.8.x   | security fixes only until 2026-08 |
-| < 0.8   | :x:                |
+| 0.11.x  | :white_check_mark: (release candidate) |
+| 0.10.x  | security fixes only |
+| < 0.10  | :x:                |

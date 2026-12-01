@@ -120,6 +120,6 @@ public sealed class GraphToolCommand : ICommand
         }
 
         string result = conn.SendGraphToolRequest(requestType, dataJson);
-        return CommandResult.Ok(result);
+        return VendorReply.ToResult($"[{conn.Name}] graphtool {requestType}", result);
     }
 }

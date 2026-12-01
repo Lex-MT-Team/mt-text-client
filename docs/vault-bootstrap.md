@@ -15,9 +15,10 @@ test suite and into mt-text-client at runtime.
 
 ## 1. Run Vault in dev mode
 
-The repo's docker-compose currently runs a service named `nexus-vault-1`
-using the upstream `hashicorp/vault:latest` image in `-dev` mode with a
-fixed root token `nexus-dev-token`.  If it isn't running, start it:
+A local development stack (or the `docker run` command below) provides a
+service named `nexus-vault-1` using the upstream `hashicorp/vault:latest` image
+in `-dev` mode with a fixed root token `nexus-dev-token`. If it isn't running,
+start it:
 
 ```bash
 # If the container already exists:

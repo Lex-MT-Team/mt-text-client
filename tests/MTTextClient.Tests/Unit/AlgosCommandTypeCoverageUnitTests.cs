@@ -289,7 +289,7 @@ public sealed class AlgosCommandTypeCoverageUnitTests
         MTTextClient.MCP.McpServer.IsFlagShapedName(value).Should().Be(flagShaped);
     }
 
-    // ── D3: strict selection for multi-signature group types ─────────────
+    // ── strict selection for multi-signature group types ─────────────────
 
     [Fact]
     public void Vector_without_signature_fails_signature_required_listing_VA_and_VG()
@@ -364,7 +364,7 @@ public sealed class AlgosCommandTypeCoverageUnitTests
         result.Message.Should().Contain("template_not_available");
     }
 
-    // ── D6: fail closed on unknown / stale templates ─────────────────────
+    // ── fail closed on unknown / stale templates ─────────────────────────
 
     [Fact]
     public void Stale_partial_bundled_template_list_fails_closed_and_sends_no_SAVE()
@@ -607,7 +607,7 @@ public sealed class AlgosCommandTypeCoverageUnitTests
         AlgosCommand.SelectBundledTemplate(root, AlgorithmGroupType.VECTOR, null).Should().BeNull();
     }
 
-    // ── D1: one display-name resolver (list = create = rename) ───────────
+    // ── one display-name resolver (list = create = rename) ───────────────
 
     [Fact]
     public void Cloned_info_does_not_shadow_the_new_label()
@@ -713,6 +713,136 @@ public sealed class AlgosCommandTypeCoverageUnitTests
             "create", "--source-id", "803", "--new-name", "Fresh label", "--no-dry-run", "--confirm");
 
         sent.Should().BeGreaterThan(0, result.Message);
+        // Traffic alone does not prove success: the notification never arrived,
+        // so the result must say so instead of reporting a timeout as OK.
+        result.Success.Should().BeFalse(result.Message);
+        result.Code.Should().Be("unconfirmed");
+        result.Message.Should().Contain("unconfirmed");
+    }
+
+    // ── a write whose transport is gone is unconfirmed, never OK ──────────
+
+    [Fact]
+    public void Create_without_a_transport_is_unconfirmed_not_success()
+    {
+        using Rig rig = new(Row(810, "VA", AlgorithmGroupType.VECTOR, "Vector", "src"));
+        rig.BlockSends();
+
+        var (result, sent, elapsed) = rig.RunCountingTraffic(
+            "create", "--source-id", "810", "--new-name", "Fresh label", "--no-dry-run", "--confirm");
+
+        result.Success.Should().BeFalse(result.Message);
+        result.Code.Should().Be("unconfirmed");
+        result.Message.Should().Contain("unconfirmed");
+        sent.Should().Be(0);
+        elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2), "no transport means no wait");
+    }
+
+    [Fact]
+    public void Save_without_a_transport_is_unconfirmed_not_success()
+    {
+        using Rig rig = new(Row(811, "VA", AlgorithmGroupType.VECTOR, "Vector", "src"));
+        rig.BlockSends();
+
+        var (result, sent, elapsed) = rig.RunCountingTraffic("save", "811");
+
+        result.Success.Should().BeFalse(result.Message);
+        result.Code.Should().Be("unconfirmed");
+        result.Message.Should().Contain("unconfirmed");
+        sent.Should().Be(0);
+        elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public void Rename_without_a_transport_is_unconfirmed_not_success()
+    {
+        using Rig rig = new(Row(812, "VA", AlgorithmGroupType.VECTOR, "Vector", "old"));
+        rig.BlockSends();
+
+        var (result, sent, elapsed) = rig.RunCountingTraffic("rename", "812", "A new label");
+
+        result.Success.Should().BeFalse(result.Message);
+        result.Code.Should().Be("unconfirmed");
+        result.Message.Should().Contain("unconfirmed");
+        sent.Should().Be(0);
+        elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public void Start_without_a_transport_is_unconfirmed_not_success()
+    {
+        AlgorithmData row = Row(813, "VA", AlgorithmGroupType.VECTOR, "Vector", "src");
+        row.symbol = "BTCUSDT";
+        row.marketType = MarketType.SPOT;
+        using Rig rig = new(row);
+        rig.BlockSends();
+
+        var (result, sent, elapsed) = rig.RunCountingTraffic("start", "813");
+
+        result.Success.Should().BeFalse(result.Message);
+        result.Code.Should().Be("unconfirmed");
+        result.Message.Should().Contain("unconfirmed");
+        sent.Should().Be(0);
+        elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public void Bulk_edit_timeout_is_unconfirmed_and_leaves_the_cache_unchanged()
+    {
+        AlgorithmData row = Row(820, "VA", AlgorithmGroupType.VECTOR, "Vector", "src");
+        string before = row.argsJson!;
+        using Rig rig = new(row);
+        rig.BlockSends();
+
+        CommandResult result = rig.Run(
+            "bulk-edit",
+            "--filter", "{\"ids\":[820]}",
+            "--mutation", "{\"set\":{\"autoStart\":\"ON\"}}",
+            "--confirm");
+
+        result.Success.Should().BeFalse(result.Message);
+        result.Code.Should().Be("unconfirmed");
+        result.Message.Should().Contain("timed out");
+        rig.CachedArgs(820).Should().Be(before,
+            "a save without a reply must not rewrite the local row");
+    }
+
+    [Fact]
+    public void Bulk_edit_refuses_a_running_row_without_mutating_it()
+    {
+        AlgorithmData row = Row(821, "VA", AlgorithmGroupType.VECTOR, "Vector", "src");
+        row.isRunning = true;
+        string before = row.argsJson!;
+        using Rig rig = new(row);
+
+        CommandResult result = rig.Run(
+            "bulk-edit",
+            "--filter", "{\"ids\":[821]}",
+            "--mutation", "{\"set\":{\"autoStart\":\"ON\"}}",
+            "--confirm");
+
+        result.Success.Should().BeFalse(result.Message);
+        result.Code.Should().Be("bulk_failed");
+        rig.CachedArgs(821).Should().Be(before,
+            "a refused mutation must not rewrite the local row");
+    }
+
+    [Fact]
+    public void Bulk_edit_all_schema_mismatch_is_bulk_failed()
+    {
+        using Rig rig = new(Row(822, "VA", AlgorithmGroupType.VECTOR, "Vector", "src"));
+
+        CommandResult result = rig.Run(
+            "bulk-edit",
+            "--filter", "{\"ids\":[822]}",
+            "--mutation", "{\"set\":{\"noSuchParameter\":\"x\"}}",
+            "--confirm");
+
+        result.Success.Should().BeFalse(result.Message);
+        result.Code.Should().Be("bulk_failed");
+        JObject data = JObject.FromObject(result.Data!);
+        data["Outcome"]!["Rejected"]!.Value<int>().Should().Be(1);
+        data["Outcome"]!["Unchanged"]!.Value<int>().Should().Be(0);
     }
 
     [Fact]
@@ -838,6 +968,22 @@ public sealed class AlgosCommandTypeCoverageUnitTests
                 });
 
         public CommandResult Run(params string[] args) => _command.Execute(args);
+
+        public string? CachedArgs(long id) => _conn.AlgoStore.FindById(id)?.argsJson;
+
+        /// <summary>
+        /// Trip the connection's circuit breaker so the next request is refused
+        /// before it reaches the transport. The command gets a null notification,
+        /// which is the same shape as a timeout and must be reported as
+        /// unconfirmed — never as success.
+        /// </summary>
+        public void BlockSends()
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                _conn.Circuit.RecordFailure();
+            }
+        }
 
         /// <summary>
         /// Runs a command and reports how many datagrams reached the core's

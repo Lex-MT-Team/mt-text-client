@@ -5,6 +5,7 @@ using MTShared.Network.Notifications;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -66,7 +67,7 @@ public sealed class CoreConnection : IDisposable
     private readonly ConcurrentDictionary<string, int> _klineSubscriptionIds = new ConcurrentDictionary<string, int>();
     private int _tickerSubscriptionId;
     private readonly ConcurrentDictionary<string, int> _profilingSubscriptionIds = new ConcurrentDictionary<string, int>();
-    private readonly ConcurrentDictionary<string, Action<MTShared.Network.AlgorithmProfilingData>> _profilingCallbacks = new ConcurrentDictionary<string, Action<MTShared.Network.AlgorithmProfilingData>>();
+    private readonly ConcurrentDictionary<string, Action<MTShared.Network.BaseAlgorithmProfilingData>> _profilingCallbacks = new ConcurrentDictionary<string, Action<MTShared.Network.BaseAlgorithmProfilingData>>();
 
     private bool _isConnected;
     private bool _disposed;
@@ -88,6 +89,12 @@ public sealed class CoreConnection : IDisposable
 
     /// <summary>Per-connection algorithm store.</summary>
     public AlgorithmStore AlgoStore { get; } = new();
+
+    /// <summary>Per-domain data readiness for the current profile data generation.</summary>
+    public DataReadinessTracker Readiness { get; }
+
+    /// <summary>Subscription request state, one identity per key.</summary>
+    public SubscriptionRegistry Subscriptions { get; } = new();
 
     /// <summary>Per-connection account data store (balances, orders, positions).</summary>
     public AccountStore AccountStore { get; } = new();
@@ -155,7 +162,7 @@ public sealed class CoreConnection : IDisposable
     public event Action<CoreConnection>? OnCoreStatusReceived;
     public event Action<CoreConnection, int>? OnTradePairsLoaded;
     public event Action<CoreConnection>? OnAccountDataReceived;
-    public event Action<CoreConnection, string, MTShared.Network.AlgorithmProfilingData>? OnProfilingDataReceived;
+    public event Action<CoreConnection, string, MTShared.Network.BaseAlgorithmProfilingData>? OnProfilingDataReceived;
     /// <summary>
     /// Fired when MTCore restarts while the UDP connection stays alive.
     /// Detected via connectionId or serverStartTime change in ConnectionInfoData.
@@ -163,9 +170,10 @@ public sealed class CoreConnection : IDisposable
     /// </summary>
     public event Action<CoreConnection>? OnCoreRestarted;
 
-    public CoreConnection(ServerProfile profile)
+    public CoreConnection(ServerProfile profile, GenerationClock? generationClock = null)
     {
         Profile = profile ?? throw new ArgumentNullException(nameof(profile));
+        Readiness = new DataReadinessTracker(generationClock);
 
         // Wire internal store events to connection-level events
         CoreStatusStore.OnStatusUpdated += _ => OnCoreStatusReceived?.Invoke(this);
@@ -333,10 +341,18 @@ public sealed class CoreConnection : IDisposable
         // initial Subscribe means SendAlgorithmRequest etc. can rely on the
         // TCS queue path from the first connect onward.
         SubscribeNotifications();
+
+        // Request state for the initial set: the id is what the SDK
+        // allocated; data may arrive later, which the stores record separately.
+        Subscriptions.Set("algorithms", _algorithmsSubscriptionId);
+        Subscriptions.Set("exchange-info", _exchangeInfoSubscriptionId);
+        Subscriptions.Set("core-status", _coreStatusSubscriptionId);
+        Subscriptions.Set("uds", _udsSubscriptionId);
     }
 
     private void Unsubscribe()
     {
+        Subscriptions.ClearAll();
         if (_udpClient == null)
         {
             return;
@@ -666,13 +682,17 @@ public sealed class CoreConnection : IDisposable
 
     /// <summary>Force-refresh positions + balances via a transient UDS read.
     /// AccountInfoData arrives on the same UDS channel and carries both
-    /// position list and balance dictionary. Always marks Last{Position,Balance}Update
-    /// after the call so callers can distinguish "queried, empty" from "never queried".</summary>
+    /// position list and balance dictionary. Timestamps advance only when a
+    /// snapshot actually arrived; a failed read must not look fresh to the
+    /// commands that gate on it.</summary>
     public bool ForceRefreshAccount(int timeoutMs = 5_000)
     {
         bool gotData = ReadFreshUDSData<AccountInfoData>(NetworkMessageType.UDS_ACCOUNT_INFO_RESULT, timeoutMs);
-        if (AccountStore.LastPositionUpdate == default) { AccountStore.LastPositionUpdate = DateTime.UtcNow; }
-        if (AccountStore.LastBalanceUpdate == default)  { AccountStore.LastBalanceUpdate  = DateTime.UtcNow; }
+        if (gotData)
+        {
+            AccountStore.LastPositionUpdate = DateTime.UtcNow;
+            AccountStore.LastBalanceUpdate = DateTime.UtcNow;
+        }
         return gotData;
     }
 
@@ -681,7 +701,10 @@ public sealed class CoreConnection : IDisposable
     public bool ForceRefreshBalances(int timeoutMs = 5_000)
     {
         bool gotData = ReadFreshUDSData<BalanceListData>(NetworkMessageType.UDS_BALANCE_LIST_RESULT, timeoutMs);
-        if (AccountStore.LastBalanceUpdate == default) { AccountStore.LastBalanceUpdate = DateTime.UtcNow; }
+        if (gotData)
+        {
+            AccountStore.LastBalanceUpdate = DateTime.UtcNow;
+        }
         return gotData;
     }
 
@@ -742,13 +765,19 @@ public sealed class CoreConnection : IDisposable
     /// `mt_tpsl_subscribe` first. Returns true if at least one
     /// TPSLInfoListData drop arrived. Lazily creates TPSLStore if absent so
     /// the cancel/split/join paths can read the cached vendor payload.</summary>
+    public bool LastTpslReadSettled { get; private set; }
+    public string? LastTpslReadFingerprint { get; private set; }
+
     public bool ForceRefreshTPSL(int timeoutMs = 5_000)
     {
-        if (_udpClient == null) { return false; }
+        if (_udpClient == null || !_udpClient.IsConnected) { return false; }
         if (TPSLStore == null) { TPSLStore = new TPSLStore(); }
+        LastTpslReadSettled = false;
+        LastTpslReadFingerprint = null;
         int subId = -1;
         var done = new System.Threading.ManualResetEventSlim(false);
         int dropsReceived = 0;
+        long lastDropTicks = 0;
         try
         {
             subId = _udpClient.SendAlgorithmTPSLsSubscribe(
@@ -756,14 +785,34 @@ public sealed class CoreConnection : IDisposable
                 {
                     TPSLStore.ProcessData(data);
                     System.Threading.Interlocked.Increment(ref dropsReceived);
+                    System.Threading.Volatile.Write(ref lastDropTicks,
+                        System.Diagnostics.Stopwatch.GetTimestamp());
                     done.Set();
                 },
                 -1);
             if (done.Wait(timeoutMs))
             {
-                // Grace window for the rest of the snapshot to arrive
-                // (multi-market initial-list comes in segments on some venues).
-                System.Threading.Thread.Sleep(500);
+                // The initial list has no wire-level "last segment" marker on
+                // every venue, so a first drop is not proof of completeness.
+                // Require a quiet window after the last segment. This is a
+                // fail-closed guard for absence claims, not a protocol proof;
+                // callers that need completeness check LastTpslReadSettled.
+                var settle = System.Diagnostics.Stopwatch.StartNew();
+                while (settle.ElapsedMilliseconds < 1_500)
+                {
+                    System.Threading.Thread.Sleep(25);
+                    long last = System.Threading.Volatile.Read(ref lastDropTicks);
+                    if (last != 0 && System.Diagnostics.Stopwatch.GetTimestamp() - last
+                        >= 500L * System.Diagnostics.Stopwatch.Frequency / 1_000L)
+                    {
+                        LastTpslReadSettled = true;
+                        break;
+                    }
+                }
+                if (LastTpslReadSettled && TPSLStore != null)
+                {
+                    LastTpslReadFingerprint = TPSLStore.Fingerprint();
+                }
             }
             return dropsReceived > 0;
         }
@@ -1979,6 +2028,12 @@ public sealed class CoreConnection : IDisposable
                 }
             },
             _alertsSubscriptionId);
+
+        // This wire revision can allocate no id for a subscription that still
+        // delivers data; record the request either way so "requested, no data"
+        // is distinguishable from "not subscribed".
+        Subscriptions.Set("alerts", _alertsSubscriptionId,
+            _alertsSubscriptionId == 0 ? "id not allocated by this wire revision; acknowledgement not trackable" : null);
     }
 
     public void UnsubscribeAlerts()
@@ -1987,6 +2042,7 @@ public sealed class CoreConnection : IDisposable
         {
             _udpClient.SendAlertsUnsubscribe(ref _alertsSubscriptionId, Profile.Exchange);
         }
+        Subscriptions.Clear("alerts");
     }
 
     public void SubscribeAlertHistory()
@@ -2003,6 +2059,9 @@ public sealed class CoreConnection : IDisposable
                 AlertStore.AddHistory(new AlertHistoryEntry(data.exchangeType, data.ActionType.ToString(), data.GetType().Name));
             },
             _alertHistorySubscriptionId);
+
+        Subscriptions.Set("alert-history", _alertHistorySubscriptionId,
+            _alertHistorySubscriptionId == 0 ? "id not allocated by this wire revision; acknowledgement not trackable" : null);
     }
 
     public void UnsubscribeAlertHistory()
@@ -2011,6 +2070,7 @@ public sealed class CoreConnection : IDisposable
         {
             _udpClient.SendAlertsHistoryUnsubscribe(ref _alertHistorySubscriptionId, Profile.Exchange);
         }
+        Subscriptions.Clear("alert-history");
     }
 
     // CRUD on alerts via SendAlertsRequest with the right
@@ -2156,7 +2216,7 @@ public sealed class CoreConnection : IDisposable
         symbol = (symbol ?? string.Empty).ToLowerInvariant();
         string key = $"{marketType}:{symbol}:{algorithmId}";
         // Strong ref to the callback so the SDK's WeakDelegate isn't GC'd.
-        Action<MTShared.Network.AlgorithmProfilingData> cb = data => OnProfilingDataReceived?.Invoke(this, symbol, data);
+        Action<MTShared.Network.BaseAlgorithmProfilingData> cb = data => OnProfilingDataReceived?.Invoke(this, symbol, data);
         _profilingCallbacks[key] = cb;
         int existing = _profilingSubscriptionIds.TryGetValue(key, out int prev) ? prev : -1;
         int newId = _udpClient.SendAlgorithmProfilingDataSubscribe(
@@ -3083,6 +3143,15 @@ public sealed class CoreConnection : IDisposable
     {
         _isConnected = true;
         _connectedAt = DateTime.UtcNow;
+        // A new transport session is a new data generation: anything observed
+        // before it cannot be presented as current.
+        Readiness.StartGeneration("connect");
+        // The connect handshake asks for all of these; until each domain's first
+        // snapshot arrives it is Syncing, never Empty.
+        foreach (string domain in DataReadinessTracker.Domains)
+        {
+            Readiness.MarkRequested(domain);
+        }
         Subscribe();
         OnConnected?.Invoke(this);
     }
@@ -3119,6 +3188,167 @@ public sealed class CoreConnection : IDisposable
     /// the Core has restarted while the socket stayed alive.
     /// We invalidate all cached stores and fire OnCoreRestarted.
     /// </summary>
+    /// <summary>
+    /// Current per-domain readiness. Nothing here guesses: a domain with no
+    /// snapshot and no request reports Unknown, a request without data reports
+    /// Syncing, and a fresh zero-row snapshot reports Empty.
+    /// </summary>
+    public IReadOnlyList<DomainReadiness> GetReadiness(TimeSpan? silence = null)
+    {
+        if (silence is TimeSpan gap && gap > TimeSpan.FromSeconds(20))
+        {
+            // The socket can look connected while the peer is gone (a restarted
+            // Core accepts no traffic). With no packets for this long, every
+            // domain's freshness is unknown — say so instead of showing the
+            // last snapshot as current.
+            return Readiness.Evaluate(_ => default)
+                .Select(row => row with
+                {
+                    Phase = DomainPhase.Stale,
+                    Detail = $"no traffic from the core for {gap.TotalSeconds:F0}s; any value below predates that " +
+                             "silence — completeness unknown until traffic resumes",
+                })
+                .ToList();
+        }
+
+        return Readiness.Evaluate(domain =>
+        {
+            switch (domain)
+            {
+                case "status":
+                    return new StoreObservation(CoreStatusStore.HasData, NullIfDefault(CoreStatusStore.LastUpdate), null);
+
+                case "account":
+                    return new StoreObservation(
+                        AccountStore.GetAccountInfo() != null,
+                        NullIfDefault(AccountStore.LastAccountInfoUpdate),
+                        null);
+
+                case "balances":
+                    return new StoreObservation(
+                        AccountStore.GetAccountInfo() != null,
+                        NullIfDefault(AccountStore.LastAccountInfoUpdate),
+                        AccountStore.GetBalances().Count);
+
+                case "orders":
+                    return new StoreObservation(
+                        NullIfDefault(AccountStore.LastOrderUpdate).HasValue,
+                        NullIfDefault(AccountStore.LastOrderUpdate),
+                        AccountStore.GetOrders(activeOnly: false).Count);
+
+                case "positions":
+                    return new StoreObservation(
+                        AccountStore.GetAccountInfo() != null,
+                        NullIfDefault(AccountStore.LastAccountInfoUpdate),
+                        AccountStore.GetPositions(openOnly: false).Count);
+
+                case "tpsl":
+                    return new StoreObservation(TPSLStore.HasData, NullIfDefault(TPSLStore.LastUpdate), TPSLStore.GetAll().Count);
+
+                case "algos":
+                    return new StoreObservation(AlgoStore.LastUpdateUtc != default, NullIfDefault(AlgoStore.LastUpdateUtc), AlgoStore.Count);
+
+                case "exchange":
+                    return new StoreObservation(
+                        NullIfDefault(ExchangeInfoStore.LastTradePairUpdate).HasValue,
+                        NullIfDefault(ExchangeInfoStore.LastTradePairUpdate),
+                        ExchangeInfoStore.GetTradePairs().Count);
+
+                case "settings":
+                    return new StoreObservation(ProfileSettingsStore.HasData, NullIfDefault(ProfileSettingsStore.LastUpdate), null);
+
+                default:
+                    return default;
+            }
+        });
+    }
+
+    private static DateTime? NullIfDefault(DateTime value) => value == default ? null : value;
+
+    /// <summary>
+    /// Subscription request state for every key this connection holds.
+    /// Identities are re-read from the live id fields before describing,
+    /// so an unsubscribe that zeroes an id becomes NotSubscribed immediately and
+    /// a re-subscribe replaces the id instead of adding a key.
+    /// </summary>
+    public IReadOnlyList<SubscriptionState> GetSubscriptions()
+    {
+        SyncSubscriptionIdentities();
+
+        var probes = new List<(string Key, StoreObservation Obs)>
+        {
+            ("alerts", Obs(AlertStore.Count > 0, AlertStore.LastUpdate, AlertStore.Count)),
+            ("alert-history", Obs(AlertStore.HistoryCount > 0, AlertStore.LastUpdate, AlertStore.HistoryCount)),
+            ("uds", Obs(AccountStore.LastAccountInfoUpdate != default || AccountStore.LastOrderUpdate != default,
+                        Max(AccountStore.LastAccountInfoUpdate, AccountStore.LastOrderUpdate),
+                        AccountStore.GetBalances().Count + AccountStore.GetOrders(activeOnly: false).Count +
+                        AccountStore.GetPositions(openOnly: false).Count)),
+            ("algorithms", Obs(AlgoStore.LastUpdateUtc != default, AlgoStore.LastUpdateUtc, AlgoStore.Count)),
+            ("exchange-info", Obs(ExchangeInfoStore.LastTradePairUpdate != default, ExchangeInfoStore.LastTradePairUpdate,
+                                  ExchangeInfoStore.GetTradePairs().Count)),
+            ("core-status", Obs(CoreStatusStore.HasData, CoreStatusStore.LastUpdate, null)),
+            ("tpsl", Obs(TPSLStore?.HasData == true, TPSLStore?.LastUpdate, TPSLStore?.GetAll().Count)),
+            ("trading-perf", Obs(TradingPerfStore?.HasData == true, TradingPerfStore?.LastUpdate, TradingPerfStore?.Count)),
+            ("notifications", Obs(NotificationStore.Count > 0, null, NotificationStore.Count)),
+            ("market:ticker", Obs(LiveMarketStore.Count > 0, null, LiveMarketStore.Count)),
+        };
+
+        foreach (KeyValuePair<string, int> kvp in _tradeSubscriptionIds)
+        {
+            int buffered = MarketDataStore.GetTradeBuffer(kvp.Key).Count;
+            probes.Add(($"market:trade:{kvp.Key}", Obs(buffered > 0, null, buffered)));
+        }
+        foreach (KeyValuePair<string, int> kvp in _depthSubscriptionIds)
+        {
+            bool has = MarketDataStore.TryGetDepth(kvp.Key, out _);
+            probes.Add(($"market:depth:{kvp.Key}", Obs(has, null, has ? 1 : 0)));
+        }
+        foreach (KeyValuePair<string, int> kvp in _markPriceSubscriptionIds)
+        {
+            bool has = MarketDataStore.TryGetMarkPrice(kvp.Key, out _);
+            probes.Add(($"market:mark:{kvp.Key}", Obs(has, null, has ? 1 : 0)));
+        }
+        foreach (KeyValuePair<string, int> kvp in _klineSubscriptionIds)
+        {
+            bool has = MarketDataStore.TryGetLastKline(kvp.Key, out _);
+            probes.Add(($"market:kline:{kvp.Key}", Obs(has, null, has ? 1 : 0)));
+        }
+        foreach (KeyValuePair<string, int> kvp in _profilingSubscriptionIds)
+        {
+            probes.Add(($"profiling:{kvp.Key}", default));
+        }
+
+        return Subscriptions.DescribeAll(probes);
+    }
+
+    private void SyncSubscriptionIdentities()
+    {
+        Subscriptions.Set("alerts", _alertsSubscriptionId);
+        Subscriptions.Set("alert-history", _alertHistorySubscriptionId);
+        Subscriptions.Set("uds", _udsSubscriptionId);
+        Subscriptions.Set("algorithms", _algorithmsSubscriptionId);
+        Subscriptions.Set("exchange-info", _exchangeInfoSubscriptionId);
+        Subscriptions.Set("core-status", _coreStatusSubscriptionId);
+        Subscriptions.Set("tpsl", _tpslSubscriptionId);
+        Subscriptions.Set("trading-perf", _tradingPerfSubscriptionId);
+        // This wire revision returns 0 from SendNotificationSubscribe even while
+        // it delivers data, so the identity is recorded as "not allocatable"
+        // rather than pretending to hold an id.
+        Subscriptions.Set("notifications", _notificationSubscriptionId,
+            _notificationSubscriptionId == 0 ? "id not allocated by this wire revision; acknowledgement not trackable" : null);
+        Subscriptions.Set("market:ticker", _tickerSubscriptionId);
+        foreach (KeyValuePair<string, int> kvp in _tradeSubscriptionIds) Subscriptions.Set($"market:trade:{kvp.Key}", kvp.Value);
+        foreach (KeyValuePair<string, int> kvp in _depthSubscriptionIds) Subscriptions.Set($"market:depth:{kvp.Key}", kvp.Value);
+        foreach (KeyValuePair<string, int> kvp in _markPriceSubscriptionIds) Subscriptions.Set($"market:mark:{kvp.Key}", kvp.Value);
+        foreach (KeyValuePair<string, int> kvp in _klineSubscriptionIds) Subscriptions.Set($"market:kline:{kvp.Key}", kvp.Value);
+        foreach (KeyValuePair<string, int> kvp in _profilingSubscriptionIds) Subscriptions.Set($"profiling:{kvp.Key}", kvp.Value);
+    }
+
+    private static StoreObservation Obs(bool hasData, DateTime? lastUpdateUtc, int? items)
+        => new(hasData, lastUpdateUtc == default ? null : lastUpdateUtc, items);
+
+    private static DateTime Max(DateTime a, DateTime b) => a > b ? a : b;
+
     private void HandleConnectionInfoChange(ConnectionInfoData info)
     {
         int   newId        = info.connectionId;
@@ -3138,7 +3368,8 @@ public sealed class CoreConnection : IDisposable
         TPSLStore?.Clear();
         TradingPerfStore?.Clear();
 
-            OnError?.Invoke(this, $"[{Name}] Core restart detected (connectionId {_lastConnectionId} -> {newId}). Stores cleared.");
+            Readiness.StartGeneration("core-restart");
+            OnError?.Invoke(this, $"[{Name}] Core restart detected (connectionId {_lastConnectionId} -> {newId}). Stores cleared; new data generation started.");
             OnCoreRestarted?.Invoke(this);
 
             // Re-subscribe so we get fresh data pushed immediately
