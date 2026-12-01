@@ -2,12 +2,14 @@
 
 `MTShared.dll` supplies MoonTrader protocol types and the encrypted UDP client.
 `LiteNetLib.dll` supplies its UDP transport. Both are managed assemblies restored
-from the public MoonTrader CDN; they are no longer committed to this repository.
+from the public MoonTrader CDN; they are not committed to this repository.
 
-The client is pinned to MTCore **0.7.25589** (archive version **725589**) in
+The client is pinned to MTCore **0.7.26262** (archive version **726262**) in
 [`vendor.json`](vendor.json). Builds download the pinned release automatically.
-They do not follow the CDN's moving `version.txt` on every build: a newer release
-can change the protocol and require source changes.
+Every archive URL in that file was checked against the published CDN release, and
+each extracted pair is verified by SHA-256 on every build. Builds do not follow
+the CDN's moving `version.txt`: a newer release can change the protocol and needs
+source changes.
 
 ## Build prerequisites and selection
 
@@ -34,11 +36,11 @@ Use an explicit RID when the Python and .NET processes have different architectu
 
 | RID | CDN channel | Archive |
 |---|---|---|
-| `osx-arm64` | `macosx-x86_64` | `MoonTrader-version_725589.tar.xz` |
-| `osx-x64` | `macosx-x86_64` | `MoonTrader-version_725589.tar.xz` |
-| `linux-x64` | `linux-x86_64` | `MTCore-version_725589.tar.xz` |
-| `linux-arm64` | `linux-arm64` | `MTCore-version_725589.tar.xz` |
-| `win-x64` | `windows-x86_64` | `MTCore-version_725589.exe` |
+| `osx-arm64` | `macos-arm64` | `MoonTrader-version_726262.tar.xz` |
+| `osx-x64` | `macosx-x86_64` | `MoonTrader-version_726262.tar.xz` |
+| `linux-x64` | `linux-x86_64` | `MTCore-version_726262.tar.xz` |
+| `linux-arm64` | `linux-arm64` | `MTCore-version_726262.tar.xz` |
+| `win-x64` | `windows-x86_64` | `MTCore-version_726262.exe` |
 
 Other targets fail explicitly, including native Windows ARM64. Selecting a target
 for a cross-build verifies and compiles its assemblies; running its tests still

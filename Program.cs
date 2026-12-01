@@ -1,6 +1,7 @@
 using System;
 using MTTextClient.Commands;
 using MTTextClient.Core;
+using MTTextClient.Core.Diagnostics;
 using MTTextClient.MCP;
 using MTTextClient.Output;
 namespace MTTextClient;
@@ -23,9 +24,28 @@ public static class Program
     private static readonly ConnectionManager Manager = new();
     private static readonly OutputManager Output = new();
     private static readonly CommandRegistry Registry = new();
+    private static readonly DiagnosticInvestigationManager Investigations = new();
+    private static readonly System.Threading.CancellationTokenSource DiagnosticCancellation = new();
 
     public static void Main(string[] args)
     {
+        // Emit UTF-8 regardless of the platform console code page. On Windows the
+        // default is the ANSI code page (cp1252), which turns box-drawing and dash
+        // characters in JSON payloads into bytes a client cannot decode.
+        try
+        {
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
+            Console.InputEncoding = System.Text.Encoding.UTF8;
+        }
+        catch (System.IO.IOException)
+        {
+            // No console attached (service/pipe host) — stdout is still UTF-8 capable.
+        }
+        catch (System.Security.SecurityException)
+        {
+            // Restricted host: keep the platform default rather than fail startup.
+        }
+
         // MCP server mode — run stdio JSON-RPC server
         if (args.Length > 0 && args[0] == "--mcp")
         {
@@ -51,22 +71,44 @@ public static class Program
             return;
         }
 
-        PrintBanner();
-        InitializeCommands();
+        // Diagnostic evidence must survive one-shot output without the table
+        // formatter's per-cell truncation, including every fleet coverage row.
+        bool diagnosticCli = args.Length > 0 && string.Equals(args[0], "diag", StringComparison.OrdinalIgnoreCase);
+        if (diagnosticCli)
+        {
+            Output.Mode = OutputMode.Json;
+        }
+        else
+        {
+            PrintBanner();
+        }
+        Investigations.UseConnectionEvents(Manager);
+        Registry.DispatchObserver = Investigations.RecordDispatch;
+        Registry.ActiveProfileResolver = () => Manager.ActiveConnection?.Name;
+        // One-shot command invocations exit immediately, so they may collect evidence but
+        // must not claim to start a session that cannot outlive this process.
+        InitializeCommands(supportsPersistentInvestigations: args.Length == 0);
         WireEvents();
 
         // Handle Ctrl+C gracefully
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true;
+            if (diagnosticCli) { DiagnosticCancellation.Cancel(); return; }
             Console.WriteLine("\nUse 'exit' to quit.");
         };
 
         // Handle command-line arguments (non-interactive mode)
         if (args.Length > 0)
         {
-            CommandResult result = Registry.Dispatch(string.Join(" ", args));
+            CommandResult result = diagnosticCli ? Registry.DispatchArguments(args) : Registry.Dispatch(string.Join(" ", args));
             Console.WriteLine(Output.Format(result));
+            if (diagnosticCli)
+            {
+                Environment.ExitCode = result.Success ? 0 : 1;
+            }
+            Investigations.Dispose();
+            (Registry.Find("diag") as IDisposable)?.Dispose();
             Manager.Dispose();
             return;
         }
@@ -74,6 +116,8 @@ public static class Program
         // Interactive REPL
         RunRepl();
 
+        Investigations.Dispose();
+        (Registry.Find("diag") as IDisposable)?.Dispose();
         Manager.Dispose();
     }
 
@@ -82,7 +126,7 @@ public static class Program
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.WriteLine(@"
   ╔══════════════════════════════════════════╗
-  ║        MT Text Client v0.8.0             ║
+  ║        MT Text Client v0.11.0            ║
   ║   Multi-server interface to MT-Core      ║
   ║   Algos + Orders + Monitor + MCP Server     ║
   ╚══════════════════════════════════════════╝
@@ -91,7 +135,7 @@ public static class Program
         Console.WriteLine("Type 'help' for available commands, 'exit' to quit.\n");
     }
 
-    private static void InitializeCommands()
+    private static void InitializeCommands(bool supportsPersistentInvestigations)
     {
         // Connection management
         Registry.Register(new ConnectCommand(Manager));
@@ -145,6 +189,9 @@ public static class Program
         Registry.Register(new DepositCommand(Manager));
         Registry.Register(new FundingCommand(Manager));
         Registry.Register(new BuyApiLimitCommand(Manager));
+
+        // Optional read-only companion diagnostics; this never uses the MTCore connection manager.
+        Registry.Register(new DiagnosticCommand(investigations: Investigations, supportsPersistentSessions: supportsPersistentInvestigations, cancellationToken: DiagnosticCancellation.Token));
 
         // Configuration
         Registry.Register(new ProfileCommand());

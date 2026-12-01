@@ -46,9 +46,13 @@ public sealed class VendorBuildTests
     [Fact]
     public async Task VendorBootstrap_OfflineArchiveRegressionSuitePasses()
     {
+        // Use the interpreter the build was configured with; Windows CI often
+        // has no `python` shim on PATH even when the vendor bootstrap ran.
+        string python = Environment.GetEnvironmentVariable("VendorPython")
+            ?? (OperatingSystem.IsWindows() ? "python" : "python3");
         var start = new ProcessStartInfo
         {
-            FileName = OperatingSystem.IsWindows() ? "python" : "python3",
+            FileName = python,
             WorkingDirectory = RepoPaths.Root,
             RedirectStandardOutput = true,
             RedirectStandardError = true,

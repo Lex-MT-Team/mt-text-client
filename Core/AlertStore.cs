@@ -30,12 +30,14 @@ namespace MTTextClient.Core
             foreach (KeyValuePair<Int64, AlertInfoData> kvp in alerts)
             {
                 _alerts[kvp.Key] = kvp.Value;
+                LastUpdate = DateTime.UtcNow;
             }
         }
 
         public void AddOrUpdate(AlertInfoData alert)
         {
             _alerts[alert.id] = alert;
+            LastUpdate = DateTime.UtcNow;
         }
 
         public void Remove(Int64 alertId)
@@ -63,6 +65,11 @@ namespace MTTextClient.Core
             get { return _alerts.Count; }
         }
 
+        /// <summary>When this store last accepted data.</summary>
+        public DateTime LastUpdate { get; private set; }
+
+        public int HistoryCount => _history.Count;
+
         #endregion
 
         #region History
@@ -70,6 +77,7 @@ namespace MTTextClient.Core
         public void AddHistory(AlertHistoryEntry entry)
         {
             _history.Enqueue(entry);
+            LastUpdate = DateTime.UtcNow;
             while (_history.Count > _maxHistory)
             {
                 _history.TryDequeue(out _);

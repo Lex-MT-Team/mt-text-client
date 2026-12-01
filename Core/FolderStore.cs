@@ -15,7 +15,7 @@ namespace MTTextClient.Core;
 public static class FolderStore
 {
     private static readonly string Dir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        HomePaths.UserProfile,
         ".config", "mt-textclient");
 
     private static readonly string FoldersPath = Path.Combine(Dir, "folders.json");

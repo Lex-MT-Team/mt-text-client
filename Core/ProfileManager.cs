@@ -23,7 +23,7 @@ namespace MTTextClient.Core;
 public static class ProfileManager
 {
     private static readonly string ProfileDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        HomePaths.UserProfile,
         ".config", "mt-textclient");
 
     private static readonly string ProfilePath = Path.Combine(ProfileDir, "profiles.json");

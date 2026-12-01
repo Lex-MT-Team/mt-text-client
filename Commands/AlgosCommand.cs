@@ -485,8 +485,10 @@ public sealed class AlgosCommand : ICommand
 
             if (notification == null)
             {
-                return CommandResult.Ok($"[{conn.Name}] Algorithm {id}: {actionType} sent (response timed out).",
-                    new { Server = conn.Name, id, Action = actionType.ToString(), prerequisites });
+                return VendorReply.Unconfirmed(
+                    $"[{conn.Name}] Algorithm {id}: {actionType}",
+                    new { Server = conn.Name, id, Action = actionType.ToString(), prerequisites },
+                    prerequisites is { Ready: false } ? prerequisites.Detail + "." : null);
             }
 
             return notification.IsOk
@@ -505,7 +507,9 @@ public sealed class AlgosCommand : ICommand
 
             if (notification == null)
             {
-                return CommandResult.Ok($"[{conn.Name}] {actionType} sent (response timed out).");
+                return VendorReply.Unconfirmed(
+                    $"[{conn.Name}] {actionType}",
+                    new { Server = conn.Name, Action = actionType.ToString() });
             }
 
             return notification.IsOk
@@ -567,7 +571,9 @@ public sealed class AlgosCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Algorithm {id}: {actionName} sent (response timed out).");
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] Algorithm {id}: {actionName}",
+                new { Server = conn.Name, id, algo.name, Action = actionName });
         }
 
         return notification.IsOk
@@ -620,7 +626,9 @@ public sealed class AlgosCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Algorithm {id}: DELETE sent (response timed out).");
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] Algorithm {id}: DELETE",
+                new { Server = conn.Name, id, algo.name, Action = "DELETE" });
         }
 
         return notification.IsOk
@@ -656,7 +664,9 @@ public sealed class AlgosCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Algorithm {id}: TOGGLE_DEBUG sent (response timed out).");
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] Algorithm {id}: TOGGLE_DEBUG",
+                new { Server = conn.Name, id, algo.name, Action = "TOGGLE_DEBUG" });
         }
 
         return notification.IsOk
@@ -705,7 +715,9 @@ public sealed class AlgosCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Algorithm {id}: rename sent (response timed out).");
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] Algorithm {id}: rename '{oldName}' → '{newName}'",
+                new { Server = conn.Name, id, OldName = oldName, NewName = newName });
         }
 
         return notification.IsOk
@@ -917,7 +929,9 @@ public sealed class AlgosCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Group '{group.name}' ({groupId}): CLONE sent (response timed out).");
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] Group '{group.name}' ({groupId}): CLONE",
+                new { Server = conn.Name, GroupId = groupId, GroupName = group.name, Action = "CLONE_GROUP" });
         }
 
         return notification.IsOk
@@ -978,7 +992,9 @@ public sealed class AlgosCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Group '{group.name}' ({groupId}): DELETE sent (response timed out).");
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] Group '{group.name}' ({groupId}): DELETE",
+                new { Server = conn.Name, GroupId = groupId, GroupName = group.name, AlgosRemoved = algosInGroup.Count });
         }
 
         return notification.IsOk
@@ -1187,9 +1203,9 @@ public sealed class AlgosCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok(
-                $"[{sourceConn.Name} → {destConn.Name}] Algorithm '{algo.name}' copy sent (response timed out).",
-                new { Source = sourceConn.Name, Destination = destConn.Name, algo.name, algo.signature, TimedOut = true });
+            return VendorReply.Unconfirmed(
+                $"[{sourceConn.Name} → {destConn.Name}] Algorithm '{algo.name}' copy",
+                new { Source = sourceConn.Name, Destination = destConn.Name, AlgorithmName = algo.name, Signature = algo.signature });
         }
 
         return notification.IsOk
@@ -1415,9 +1431,9 @@ public sealed class AlgosCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok(
-                $"[{sourceProfileName} → {destConn.Name}] Paste sent (response timed out).",
-                new { Destination = destConn.Name, AlgorithmName = sourceName, TimedOut = true, Warnings = resultWarnings });
+            return VendorReply.Unconfirmed(
+                $"[{sourceProfileName} → {destConn.Name}] Paste '{sourceName}'",
+                new { Destination = destConn.Name, AlgorithmName = sourceName, Warnings = resultWarnings });
         }
 
         if (!notification.IsOk)
@@ -1626,15 +1642,18 @@ public sealed class AlgosCommand : ICommand
                 });
         }
 
-        // Commit path — for each algo with WillMutate=true, mutate the in-memory
-        // AlgorithmData (UpdateParameter / direct whiteList rewrite) then
-        // SendAlgorithmRequest(SAVE).  Failures recorded per row.
-        int successCount = 0;
-        int failCount = 0;
+        // Commit path — for each algo with WillMutate=true, mutate a COPY of the
+        // cached row, then send SAVE. The cache is updated only when the core
+        // confirms the write; a refused, timed-out or rejected row must not
+        // leave the local view claiming a state the core never accepted.
+        int applied = 0;
+        int unconfirmed = 0;
+        int rejected = 0;
+        int unchanged = 0;
         var rows = new List<object>(plan.Count);
         foreach (var entry in plan)
         {
-            if (entry.SchemaMismatch || !entry.WillMutate)
+            if (entry.SchemaMismatch)
             {
                 rows.Add(new
                 {
@@ -1642,37 +1661,59 @@ public sealed class AlgosCommand : ICommand
                     entry.Name,
                     entry.Signature,
                     Success = false,
-                    Reason = entry.SchemaMismatch ? "schema_mismatch" : "no_change_needed",
+                    Reason = "schema_mismatch",
                     entry.Warnings,
                 });
-                if (entry.SchemaMismatch) failCount++;
+                // A row the mutation cannot be applied to is a refusal, not an
+                // idempotent no-op. Counting it as unchanged let an all-
+                // mismatch batch report "no change" success.
+                rejected++;
                 continue;
             }
 
-            var (mutOk, mutErr) = ApplyMutation(entry.AlgoRef, mtype, mutation);
-            if (!mutOk)
+            if (!entry.WillMutate)
             {
-                rows.Add(new { entry.AlgorithmId, entry.Name, entry.Signature,
-                    Success = false, Error = mutErr, entry.Warnings });
-                failCount++;
+                rows.Add(new
+                {
+                    entry.AlgorithmId,
+                    entry.Name,
+                    entry.Signature,
+                    Success = false,
+                    Reason = "no_change_needed",
+                    entry.Warnings,
+                });
+                unchanged++;
                 continue;
             }
 
-            // Save to bench.  Cannot mutate a running algo.
+            // Cannot mutate a running algo. Refuse before touching a copy.
             if (entry.AlgoRef.isRunning)
             {
                 rows.Add(new { entry.AlgorithmId, entry.Name, entry.Signature,
                     Success = false, Error = "algorithm_running: stop it first", entry.Warnings });
-                failCount++;
+                rejected++;
                 continue;
             }
+
+            var request = new AlgorithmData(entry.AlgoRef);
+            var (mutOk, mutErr) = ApplyMutation(request, mtype, mutation);
+            if (!mutOk)
+            {
+                rows.Add(new { entry.AlgorithmId, entry.Name, entry.Signature,
+                    Success = false, Error = mutErr, entry.Warnings });
+                rejected++;
+                continue;
+            }
+
             NotificationMessageData? notif = conn.SendAlgorithmRequest(
-                entry.AlgoRef, AlgoActionType.SAVE, timeoutMs: 15_000);
+                request, AlgoActionType.SAVE, timeoutMs: 15_000);
             if (notif == null)
             {
                 rows.Add(new { entry.AlgorithmId, entry.Name, entry.Signature,
-                    Success = false, Error = "timeout", entry.Warnings });
-                failCount++;
+                    Success = false,
+                    Error = "unconfirmed: sent, no reply — read back before retrying",
+                    entry.Warnings });
+                unconfirmed++;
                 continue;
             }
             if (!notif.IsOk)
@@ -1681,9 +1722,12 @@ public sealed class AlgosCommand : ICommand
                     Success = false,
                     Error = $"mtcore_rejected: {notif.notificationCode} {notif.msgString}",
                     entry.Warnings });
-                failCount++;
+                rejected++;
                 continue;
             }
+            // Confirmed by the core: keep the local row in step with what was sent.
+            entry.AlgoRef.argsJson = request.argsJson;
+            entry.AlgoRef.description = request.description;
             rows.Add(new
             {
                 entry.AlgorithmId,
@@ -1694,20 +1738,18 @@ public sealed class AlgosCommand : ICommand
                 NewValue = entry.ProposedValue,
                 entry.Warnings,
             });
-            successCount++;
+            applied++;
         }
 
-        return CommandResult.Ok(
-            $"[{conn.Name}] bulk-edit applied: {successCount} mutated, {failCount} failed " +
-            $"(of {plan.Count} matched).  Some rows may carry warnings.",
-            new
-            {
-                Server = conn.Name,
-                Matched = plan.Count,
-                Mutated = successCount,
-                Failed = failCount,
-                PartialResult = rows,
-            });
+        BulkWriteSummary summary = BulkWriteSummary.Create(
+            requested: plan.Count,
+            applied: applied,
+            unconfirmed: unconfirmed,
+            rejected: rejected,
+            unchanged: unchanged);
+        return summary.ToResult(
+            $"[{conn.Name}] bulk-edit",
+            new { Server = conn.Name, Matched = plan.Count, Rows = rows });
     }
 
     private List<AlgorithmData> ResolveFilter(CoreConnection conn, JObject filter, out string? error)
@@ -2085,8 +2127,8 @@ public sealed class AlgosCommand : ICommand
                     .Where(n => n != "UNKNOWN"));
                 return CommandResult.Fail($"algo_type_unknown: '{algoTypeRaw}'. Known types: {known}.");
             }
-            // D3: never pick the first row of a type that has both a single and
-            // a group variant (VA/VG, AV/AG, SA/SG, BA/BG, DS/DG) — require the
+            // Never pick the first row of a type that has both a single and a
+            // group variant (VA/VG, AV/AG, SA/SG, BA/BG, DS/DG) — require the
             // signature, and reject one that does not belong to the type
             // rather than falling back to auto-discovery.
             IReadOnlyList<string> validSigs = AlgoTypeNames.SignaturesFor(wantGroupType);
@@ -2316,9 +2358,11 @@ public sealed class AlgosCommand : ICommand
         NotificationMessageData? notif = conn.SendAlgorithmRequest(
             fresh, AlgoActionType.SAVE, timeoutMs: 15_000);
         if (notif == null)
-            return CommandResult.Ok(
-                $"[{conn.Name}] algos create '{finalName}' sent (response timed out).",
-                new { Server = conn.Name, NewName = finalName, TimedOut = true });
+        {
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] algos create '{finalName}'",
+                new { Server = conn.Name, NewName = finalName });
+        }
         if (!notif.IsOk)
             return CommandResult.Fail(
                 $"[{conn.Name}] algos create '{finalName}' FAILED — {notif.notificationCode}: {notif.msgString}");
@@ -2467,8 +2511,8 @@ public sealed class AlgosCommand : ICommand
     {
         System.IO.Path.Combine(AppContext.BaseDirectory, "algorithms.json"),
         System.IO.Path.Combine(AppContext.BaseDirectory, "algoConfigs.json"),
-        System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "algorithms.json"),
-        System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "algoConfigs.json"),
+        System.IO.Path.Combine(HomePaths.UserProfile, "Documents", "algorithms.json"),
+        System.IO.Path.Combine(HomePaths.UserProfile, "Documents", "algoConfigs.json"),
         System.IO.Path.Combine(System.IO.Path.GetTempPath(), "algorithms.json"),
         System.IO.Path.Combine(System.IO.Path.GetTempPath(), "algoConfigs.json"),
     };

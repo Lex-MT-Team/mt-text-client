@@ -124,6 +124,6 @@ public sealed class AutoBuyCommand : ICommand
         }
 
         string result = conn.SendAutoBuyRequest(actionType, dataJson);
-        return CommandResult.Ok(result);
+        return VendorReply.ToResult($"[{conn.Name}] autobuy {actionType}", result);
     }
 }

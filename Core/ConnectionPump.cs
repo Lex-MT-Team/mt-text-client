@@ -71,8 +71,18 @@ public sealed class ConnectionPump : IDisposable
     /// </summary>
     private void PumpLoop(int stripe)
     {
+        DateTime lastLivenessCheck = DateTime.UtcNow;
         while (_running)
         {
+            // Liveness watchdog: a silent peer is reconnected rather than left
+            // looking connected. Cheap: one pass per worker every ~3s.
+            if (DateTime.UtcNow - lastLivenessCheck > TimeSpan.FromSeconds(3))
+            {
+                lastLivenessCheck = DateTime.UtcNow;
+                try { _manager.CheckLiveness(TimeSpan.FromSeconds(30)); }
+                catch { Interlocked.Increment(ref _totalErrors); }
+            }
+
             CoreConnection[] all = _manager.GetAllArray();
             int total = all.Length;
 

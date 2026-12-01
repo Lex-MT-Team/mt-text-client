@@ -79,18 +79,25 @@ if [ $missing -ne 0 ]; then
   exit 1
 fi
 
-# Stop any leftover MTCore + clean .NET mutex sentinels.
-# When MTCore is SIGKILLed the runtime leaves behind a sentinel at
-# /tmp/.dotnet/shm/global/MTProfile-<sha1(profile)> with the dead PID in
-# the first 16 bytes. The next start aborts with "Global profile mutex can
-# not be created - MTCore with this profile already running" until the
-# sentinel is removed.
-echo "[*] Stopping any running MTCore instances..."
-pkill -9 -f "MTCore --license-id" 2>/dev/null || true
-pkill -9 -f "./MTCore" 2>/dev/null || true
+echo "[*] Stopping any MTCore instances owned by this bench root..."
+pkill -9 -f -- "$CLONES/" 2>/dev/null || true
 sleep 2
-echo "[*] Cleaning stale .NET mutex sentinels..."
-rm -f /tmp/.dotnet/shm/global/MTProfile-* 2>/dev/null || true
+# Remove only sentinels whose profile is not live. A foreign process may hold
+# the same profile; preserve its sentinel rather than deleting global state.
+profile_is_live() {
+  local profile="$1"
+  pgrep -f -- "--profile $profile" >/dev/null 2>&1 || pgrep -f -- "--profile=$profile" >/dev/null 2>&1
+}
+echo "[*] Cleaning stale .NET mutex sentinels for dormant bench profiles..."
+for profile in "${PROFILES[@]}"; do
+  [ -n "$profile" ] || continue
+  if profile_is_live "$profile"; then
+    echo "    $profile: sentinel preserved — profile is live"
+    continue
+  fi
+  hash=$(printf '%s' "$profile" | (command -v sha1sum >/dev/null 2>&1 && sha1sum || shasum -a 1) | awk '{print $1}')
+  rm -f "/tmp/.dotnet/shm/global/MTProfile-$hash" 2>/dev/null || true
+done
 
 start_core() {
   local slot="$1"; local license="$2"; local profile="$3"; local port="$4"; local exchange="$5"

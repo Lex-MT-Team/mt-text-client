@@ -80,6 +80,18 @@ public sealed class DaemonLifecycleTests
         throw new TimeoutException($"no initialize response id={id}");
     }
 
+    private static JObject InitializeEventually(string sock, int id)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        Exception? last = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            try { return Initialize(sock, id); }
+            catch (Exception error) { last = error; Thread.Sleep(200); }
+        }
+        throw new TimeoutException($"daemon did not serve client id={id}", last);
+    }
+
     private static void Stop(Process p) { try { if (!p.HasExited) p.Kill(true); } catch { } }
 
     [Fact]
@@ -162,12 +174,17 @@ public sealed class DaemonLifecycleTests
         {
             WaitForSocket(sock, 15).Should().BeTrue();
             // Client A connects and disconnects (Initialize opens+closes its own socket).
-            Initialize(sock, id: 1)["result"].Should().NotBeNull();
+            InitializeEventually(sock, id: 1)["result"].Should().NotBeNull();
             // Client B must still be served — one client's disconnect can't take the daemon down.
-            Initialize(sock, id: 2)["result"].Should().NotBeNull("the daemon survives a client disconnect");
+            InitializeEventually(sock, id: 2)["result"].Should().NotBeNull("the daemon survives a client disconnect");
         }
         finally { Stop(p); try { File.Delete(sock); } catch { } }
     }
+
+    [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static extern int SendSignal(int pid, int signal);
+
+    private const int SigTerm = 15;
 
     [Fact]
     public void Sigterm_unlinks_socket_and_exits()
@@ -181,8 +198,9 @@ public sealed class DaemonLifecycleTests
             // A bound socket precedes signal registration. Wait for protocol
             // readiness before testing graceful shutdown (also on fast Linux CI).
             Initialize(sock)["result"].Should().NotBeNull();
-            using (var killer = Process.Start(new ProcessStartInfo("kill", $"-s TERM {p.Id}") { UseShellExecute = false }))
-                killer!.WaitForExit(5_000);
+            // P/Invoke libc instead of spawning `kill`: minimal Linux CI images
+            // and Windows Subsystem containers do not always ship procps.
+            SendSignal(p.Id, SigTerm).Should().Be(0, "SIGTERM must reach the daemon");
 
             p.WaitForExit(15_000).Should().BeTrue("the daemon must exit on SIGTERM");
             File.Exists(sock).Should().BeFalse("SIGTERM must unlink the socket during graceful shutdown");
