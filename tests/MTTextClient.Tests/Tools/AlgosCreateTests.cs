@@ -18,8 +18,8 @@ namespace MTTextClient.Tests.Tools;
 ///     one algorithm of the requested group_type.
 ///   • Unknown algo_type returns the structured 'algo_type_unknown:' error
 ///     with the list of allowed types.
-///   • Unknown override fields are warned (unknown_override_fields) but
-///     accepted — the caller may know about a new MT field before MCP.
+///   • Unknown override fields are listed by a dry-run; a commit with an
+///     unapplied/unknown override fails before SAVE.
 ///   • template_not_available is returned when no source can be found
 ///     AND no source_algo_id was specified.
 /// </summary>
@@ -90,13 +90,10 @@ public sealed class AlgosCreateTests
             algo_type = "TOTALLY_NOT_REAL",
             confirm = true,
         });
-        resp.InnerSuccess.Should().BeFalse();
-        // The MCP dispatcher's allow-list strips the unknown value before
-        // calling the handler, which then reports "algo_type_required" because
-        // no --algo-type flag reached it.  Either signal is acceptable proof
-        // that an unknown group_type was rejected before any wire call.
-        string msg = resp.InnerMessage ?? "";
-        msg.Should().Match(m => m.Contains("algo_type_unknown") || m.Contains("algo_type_required"));
+        resp.IsRpcError.Should().BeTrue(
+            because: "an unknown algo_type is rejected by the gateway validator before dispatch");
+        string msg = resp.Envelope.TryGetProperty("message", out var m) ? m.GetString() ?? "" : "";
+        msg.Should().Contain("algo_type_unknown");
     }
 
     [SkippableFact]

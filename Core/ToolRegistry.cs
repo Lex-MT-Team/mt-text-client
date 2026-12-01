@@ -266,17 +266,24 @@ public static class ToolRegistry
                 "Algorithm group_type: SHOTS, SHOT_DETECT, AVERAGES, WATCHERS, SIGNALS, SAVER, DEPTHSHOTS, VECTOR. " +
                 "Required when source_algo_id is omitted (auto-discover path)."),
             Prop("preset_name", "string",
-                "Optional signature filter (e.g. 'SG' for Shots Group) — narrows auto-discovery " +
-                "when multiple algos of the same group_type exist on the target profile"),
+                "Signature code (letters/digits, e.g. 'VG' Vector Group, 'VA' Vector, 'AG'/'AV', 'SG'/'SA'). " +
+                "REQUIRED on the auto-discover path for group types with both a single and a group variant " +
+                "(VECTOR, AVERAGES, SHOTS, SHOT_DETECT, DEPTHSHOTS) — omitting it fails with signature_required; " +
+                "a code that does not belong to algo_type fails with signature_invalid. Display names are rejected."),
             Prop("source_algo_id", "string",
                 "Explicit clone source — overrides auto-discovery.  Use this when you want " +
                 "a specific algorithm's argsJson as the template (deterministic)."),
             Prop("new_name", "string",
-                "Name for the new algorithm.  Default: '<source_name>_copy_<unix_ts>'."),
+                "Display label for the new algorithm (stored in description and the info argument; the core " +
+                "type name is set from the signature).  Default: '<core_type_name>_copy_<unix_ts>'.  Letters, " +
+                "digits, spaces, '-', '_', '.' are kept, other characters stripped.  Rejected: a name starting " +
+                "with '-' or containing '--' (flag-shaped), any name with the reserved 'mt-algo-' prefix " +
+                "(the client treats it as a localization key / synthetic value and hides it), and a core " +
+                "type name such as 'Vector' or 'Averages Group' (the list already uses those names)."),
             Prop("overrides_json", "string",
                 "Optional JSON object of {paramKey: newValue} field overrides applied on top of the cloned template. " +
-                "Unknown keys are warned (unknown_override_fields) but accepted — a caller may know about a new MT " +
-                "field before the MCP layer does."),
+                "Unknown keys are listed by a dry-run; a commit with an unapplied/unknown override fails before SAVE. " +
+                "The 'info' key is reserved for the display label; use new_name."),
             Prop("force", "boolean", "Accept the duplicate_name warning and create a separate row anyway"),
             Prop("no_dry_run", "boolean", "When true, commit; when false/omitted, return a dry-run preview"),
             Prop("confirm", "boolean", "Must be true to commit (no_dry_run + confirm); dry-run runs without commit",

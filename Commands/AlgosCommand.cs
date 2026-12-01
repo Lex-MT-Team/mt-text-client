@@ -45,49 +45,6 @@ namespace MTTextClient.Commands;
 ///   - DELETE_GROUP uses AlgorithmData (single request), not AlgorithmListData.
 ///     Core handles DELETE_GROUP in AlgorithmRequest handler, not AlgorithmListRequest.
 /// </summary>
-/// <summary>
-/// Maps algorithm signature codes to their Core-internal type names.
-/// Core uses AlgorithmData.name as the type identifier in a switch statement
-/// to instantiate the correct algorithm class. If name doesn't match exactly,
-/// the algo silently fails to start (null algorithm, no error).
-/// </summary>
-internal static class AlgoTypeNames
-{
-    private static readonly Dictionary<string, string> SignatureToName = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["SA"] = "Shot",
-        ["SG"] = "Shots Group",
-        ["DS"] = "Depth Shot",
-        ["DSG"] = "Depth Shots Group",
-        ["MW"] = "Markets Watcher",
-        ["AV"] = "Averages",
-        ["AG"] = "Averages Group",
-        ["VE"] = "Vector",
-        ["VG"] = "Vector Group",
-        ["SI"] = "Signal",
-        ["MS"] = "Markets Saver",
-    };
-
-    private static readonly HashSet<string> CoreTypeNames =
-        new(SignatureToName.Values, StringComparer.Ordinal);
-
-    /// <summary>
-    /// Resolves the Core-internal algorithm type name from a signature code.
-    /// Returns null if the signature is unknown.
-    /// </summary>
-    public static string? Resolve(string? signature)
-        => signature != null && SignatureToName.TryGetValue(signature, out string? name) ? name : null;
-
-    /// <summary>
-    /// True when <paramref name="name"/> is one of the type names MTCore's
-    /// algorithm factory switches on. A stored name that fails this check
-    /// cannot be instantiated: the factory falls through and returns null
-    /// without raising an error.
-    /// </summary>
-    public static bool IsCoreTypeName(string? name)
-        => name != null && CoreTypeNames.Contains(name);
-}
-
 public sealed class AlgosCommand : ICommand
 {
     private readonly ConnectionManager _manager;
@@ -308,26 +265,17 @@ public sealed class AlgosCommand : ICommand
     /// alongside as CoreName for joins / id-based tooling.
     /// </summary>
     private static string ResolveDisplayName(AlgorithmData algo)
-    {
-        AlgorithmConfig? config = AlgorithmStore.ParseConfig(algo);
-        if (config?.Parameters != null)
-        {
-            foreach (AlgorithmParameter parameter in config.Parameters)
-            {
-                if (!string.Equals(parameter.Key, "info", System.StringComparison.OrdinalIgnoreCase))
-                    continue;
-                string? value = parameter.DisplayValue?.Trim();
-                if (!string.IsNullOrWhiteSpace(value)
-                    && !value.StartsWith("mt-algo-", System.StringComparison.OrdinalIgnoreCase))
-                    return value;
-            }
-        }
-        string? description = algo.description?.Trim();
-        if (!string.IsNullOrWhiteSpace(description)
-            && !description.StartsWith("mt-algo-", System.StringComparison.OrdinalIgnoreCase))
-            return description;
-        return algo.name;
-    }
+        // Same resolver as create (duplicate detection) and rename, so what the
+        // list shows is exactly what a duplicate check compares against.
+        // When there is no user label, fall back to the canonical type name for
+        // the signature, then to a non-hidden stored name (only a core type
+        // name can reach here), then to a neutral string. Never the raw
+        // mt-algo- name the resolver hid.
+        => AlgoTypeNames.DisplayNameOf(algo)
+           ?? AlgoTypeNames.Resolve(algo.signature)
+           ?? (string.IsNullOrWhiteSpace(algo.name) || AlgoTypeNames.IsHiddenLabel(algo.name)
+               ? AlgoTypeNames.UnlabeledDisplayName
+               : algo.name.Trim());
 
     /// <summary>List algos across ALL connected servers.</summary>
     private CommandResult ListAllAlgos()
@@ -527,16 +475,26 @@ public sealed class AlgosCommand : ICommand
                     " <display name>` restores it and keeps the label in description.");
             }
 
+            // Surface the START prerequisites on the result instead of leaving the
+            // caller to discover an unresolved market/symbol afterwards.
+            AlgoPrerequisite? prerequisites = actionType == AlgoActionType.START
+                ? AlgoPrerequisite.Describe(algo)
+                : null;
+
             NotificationMessageData? notification = conn.SendAlgorithmRequest(algo, actionType);
 
             if (notification == null)
             {
-                return CommandResult.Ok($"[{conn.Name}] Algorithm {id}: {actionType} sent (response timed out).");
+                return CommandResult.Ok($"[{conn.Name}] Algorithm {id}: {actionType} sent (response timed out).",
+                    new { Server = conn.Name, id, Action = actionType.ToString(), prerequisites });
             }
 
             return notification.IsOk
-                ? CommandResult.Ok($"[{conn.Name}] Algorithm {id} ({algo.name}): {actionType} ✓",
-                    new { Server = conn.Name, id, algo.name, Action = actionType.ToString(), notification.msgString })
+                ? CommandResult.Ok(
+                    $"[{conn.Name}] Algorithm {id} ({algo.name}): {actionType} ✓" +
+                    (prerequisites is { Ready: false } ? $" — {prerequisites.Detail}." : ""),
+                    new { Server = conn.Name, id, algo.name, Action = actionType.ToString(),
+                          notification.msgString, prerequisites })
                 : CommandResult.Fail($"[{conn.Name}] Algorithm {id} ({algo.name}): {actionType} FAILED — {notification.notificationCode}: {notification.msgString}");
         }
         else
@@ -731,23 +689,17 @@ public sealed class AlgosCommand : ICommand
         }
 
         string? newName = string.Join(" ", args, 1, args.Length - 1);
-        string? oldName = algo.description ?? algo.name;
+        if (IsReservedDisplayName(newName))
+            return CommandResult.Fail(ReservedDisplayNameError(newName));
+        // Shared resolver with create: description unless it is a localization
+        // key, else a legacy (non-canonical) name, else the type name itself.
+        string? oldName = AlgoTypeNames.DisplayNameOf(algo) ?? algo.name;
 
         // BUG FIX: Core uses AlgorithmData.name as the algorithm type identifier
         // (e.g. "Shot", "Shots Group") in a switch statement. Overwriting it with a
-        // user display name causes the algo to silently fail to start.
-        // Store the display name in the description field instead.
-        var request = new AlgorithmData(algo)
-        {
-            description = newName,
-        };
-
-        // Ensure the type name is correct (in case it was previously corrupted by rename)
-        string? typeName = AlgoTypeNames.Resolve(algo.signature);
-        if (typeName != null)
-        {
-            request.name = typeName;
-        }
+        // user display name causes the algo to silently fail to start. The label
+        // goes in description + the info argument; name is re-canonicalised.
+        AlgorithmData request = BuildRenameRequest(algo, newName);
 
         NotificationMessageData? notification = conn.SendAlgorithmRequest(request, AlgoActionType.SAVE);
 
@@ -2056,6 +2008,22 @@ public sealed class AlgosCommand : ICommand
         CoreConnection? conn = ResolveConnection(targetProfile, out CommandResult? error);
         if (conn == null) return error!;
 
+        // Defence in depth for the MCP gateway check: ParseFlagsList reads
+        // `--new-name --no-dry-run` as a boolean --new-name plus a real
+        // --no-dry-run, turning a dry run into a commit. A --new-name / --signature / --source-id
+        // without a value, or whose value is flag-shaped, is refused here.
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (!args[i].Equals("--new-name", StringComparison.OrdinalIgnoreCase)
+                && !args[i].Equals("--signature", StringComparison.OrdinalIgnoreCase)
+                && !args[i].Equals("--source-id", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (i + 1 >= args.Length || AlgoTypeNames.IsFlagShaped(args[i + 1]))
+                return CommandResult.Fail(
+                    $"flag_value_required: {args[i]} must be followed by a value that does not start with '-' " +
+                    "or contain '--' (a flag-shaped value would be parsed as a separate flag).");
+        }
+
         var flags = ParseFlagsList(args);
         string? algoTypeRaw = flags.GetValueOrDefault("--algo-type");
         string? sigFilter = flags.GetValueOrDefault("--signature");
@@ -2068,6 +2036,20 @@ public sealed class AlgosCommand : ICommand
 
         if (!dryRun && !confirmFlag)
             return CommandResult.Fail("algos create --no-dry-run requires --confirm.");
+
+        // A present --source-id must be a usable positive id; otherwise a typo
+        // silently falls through to auto-discovery and clones the wrong type.
+        if (flags.ContainsKey("--source-id") &&
+            (!long.TryParse(sourceIdRaw, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out long parsedSourceId)
+             || parsedSourceId <= 0))
+        {
+            return CommandResult.Fail(
+                $"source_algo_id_invalid: '{sourceIdRaw}' must be a positive numeric algorithm id.");
+        }
+
+        if (flags.ContainsKey("--new-name") && string.IsNullOrWhiteSpace(newName))
+            return CommandResult.Fail("new_name_invalid: --new-name requires a non-blank value.");
 
         // Resolve overrides JSON (base64 or raw).
         JObject overrides = new();
@@ -2103,7 +2085,28 @@ public sealed class AlgosCommand : ICommand
                     .Where(n => n != "UNKNOWN"));
                 return CommandResult.Fail($"algo_type_unknown: '{algoTypeRaw}'. Known types: {known}.");
             }
-            // Scan the bench for a match.
+            // D3: never pick the first row of a type that has both a single and
+            // a group variant (VA/VG, AV/AG, SA/SG, BA/BG, DS/DG) — require the
+            // signature, and reject one that does not belong to the type
+            // rather than falling back to auto-discovery.
+            IReadOnlyList<string> validSigs = AlgoTypeNames.SignaturesFor(wantGroupType);
+            if (string.IsNullOrWhiteSpace(sigFilter))
+            {
+                if (AlgoTypeNames.RequiresSignature(wantGroupType))
+                    return CommandResult.Fail(
+                        $"signature_required: group_type={wantGroupType} has both single and group variants " +
+                        $"({string.Join(", ", validSigs)}); specify --signature (MCP: preset_name) as one of " +
+                        $"{string.Join("|", validSigs)}, or --source-id N.");
+                sigFilter = null;
+            }
+            else if (!AlgoTypeNames.IsSignatureOf(wantGroupType, sigFilter))
+            {
+                return CommandResult.Fail(
+                    $"signature_invalid: '{sigFilter}' is not a signature of group_type={wantGroupType}. " +
+                    $"Valid: {(validSigs.Count > 0 ? string.Join("|", validSigs) : "(none known)")}.");
+            }
+
+            // Scan the bench for a match (exact signature when one was given).
             foreach (var a in conn.AlgoStore.GetAll())
             {
                 if (a.groupType != wantGroupType) continue;
@@ -2132,7 +2135,7 @@ public sealed class AlgosCommand : ICommand
                 // bundled algoConfigs.json. Its argument set may predate the
                 // connected core, so a created algorithm may not be startable
                 // until the core broadcasts its config-list (issue #44).
-                source = TryLoadAlgoTemplateFromConfig(wantGroupType, sigFilter, out var templatePath);
+                source = TryLoadAlgoTemplateFromConfig(BundledTemplatePaths, wantGroupType, sigFilter, out var templatePath);
                 if (source == null)
                 {
                     return CommandResult.Fail(
@@ -2147,6 +2150,39 @@ public sealed class AlgosCommand : ICommand
             }
         }
 
+        // A pinned source must still agree with any explicit selectors; do not
+        // silently ignore --algo-type/--signature when --source-id is used.
+        if (!string.IsNullOrWhiteSpace(algoTypeRaw))
+        {
+            if (!Enum.TryParse<AlgorithmGroupType>(algoTypeRaw.ToUpperInvariant(), out var pinnedGroup) ||
+                !Enum.IsDefined(typeof(AlgorithmGroupType), pinnedGroup) ||
+                pinnedGroup == AlgorithmGroupType.UNKNOWN)
+                return CommandResult.Fail($"algo_type_unknown: '{algoTypeRaw}'.");
+            if (source.groupType != pinnedGroup)
+                return CommandResult.Fail(
+                    $"source_selector_mismatch: source id={source.id} has group_type={source.groupType}, " +
+                    $"requested {algoTypeRaw}.");
+        }
+        if (!string.IsNullOrWhiteSpace(sigFilter) &&
+            !string.Equals(source.signature, sigFilter.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return CommandResult.Fail(
+                $"source_selector_mismatch: source id={source.id} has signature={source.signature ?? "?"}, " +
+                $"requested {sigFilter}.");
+        }
+
+        // A selected source with no real argument values cannot produce a
+        // startable algorithm. This applies to every path: a pinned source, a
+        // core config-list template, or a bundled template. Checking only the
+        // bundled file left empty core/pinned sources reaching SAVE.
+        if (!TryGetUsableArgumentPayload(source, out _))
+        {
+            return CommandResult.Fail(
+                $"source_no_usable_arguments: source (id={source.id}, signature='{source.signature}', " +
+                $"name='{source.name}') has empty, null-only, or malformed Arguments; refusing to create " +
+                "an algorithm the core could not start. Choose a source with real parameter values.");
+        }
+
         // Clone the source — preserves whole argsJson verbatim (Layer 1 + 3).
         var fresh = new AlgorithmData(source)
         {
@@ -2155,16 +2191,32 @@ public sealed class AlgosCommand : ICommand
             isProcessing = false,
             groupID = 0,
         };
-        string finalName = newName ?? $"{source.name}_copy_{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
-        fresh.name = finalName;
+        // `name` is the core type identifier the core's algorithm factory
+        // switches on ("Vector", "Vector Group", "Averages", "Averages Group",
+        // ...). Refuse any source whose signature cannot be canonicalised:
+        // falling back to a core-looking name would preserve an invalid
+        // signature and misclassify the row for the signature-keyed scanner.
+        string? coreTypeName = AlgoTypeNames.Resolve(source.signature);
+        if (coreTypeName == null)
+            return CommandResult.Fail(
+                $"source_signature_unknown: source (id={source.id}, signature='{source.signature}', name='{source.name}') " +
+                "has no canonical core type name; refusing to create an algorithm the core could not instantiate. " +
+                "Use a source with a known signature.");
+        fresh.name = coreTypeName;
+        if (newName != null && IsReservedDisplayName(newName))
+            return CommandResult.Fail(ReservedDisplayNameError(newName));
+        string finalName = newName ?? $"{fresh.name}_copy_{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
+        // Label goes in BOTH description and the info argument (when the
+        // template has one): the resolver reads info first, so a cloned
+        // non-empty info would otherwise shadow the new label.
+        SetDisplayLabel(fresh, finalName);
 
-        // Duplicate-name check on destination.
-        AlgorithmData? duplicate = null;
-        foreach (var existing in conn.AlgoStore.GetAll())
-        {
-            if (string.Equals(existing.name, finalName, StringComparison.OrdinalIgnoreCase))
-            { duplicate = existing; break; }
-        }
+        // Duplicate-name check on destination — compares resolved display
+        // names (info, then description, then a legacy label in name; never a
+        // canonical type name or an mt-algo- value), the same resolver the list
+        // view uses. --force bypasses only the refusal: the duplicate is still
+        // reported in the result.
+        AlgorithmData? duplicate = AlgoTypeNames.FindByDisplayName(conn.AlgoStore.GetAll(), finalName);
         if (duplicate != null && !force)
         {
             return CommandResult.Fail(
@@ -2181,6 +2233,9 @@ public sealed class AlgosCommand : ICommand
             foreach (var prop in overrides.Properties())
             {
                 string key = prop.Name;
+                if (string.Equals(key, "info", StringComparison.OrdinalIgnoreCase))
+                    return CommandResult.Fail(
+                        "override_reserved: 'info' is the display label; use --new-name / new_name instead.");
                 string newVal = prop.Value.Type switch
                 {
                     JTokenType.String => prop.Value.Value<string>() ?? "",
@@ -2205,6 +2260,16 @@ public sealed class AlgosCommand : ICommand
         // start on MTCore 0.7.24554 (issue #44).
         int unknownFieldsPreserved = CountTemplateUnknownArgs(fresh);
 
+        // A requested override that cannot be applied must never reach SAVE;
+        // otherwise the persisted row silently diverges from the request.
+        // Dry-run keeps the list as a preview, the commit fails closed.
+        if (!dryRun && unknownOverrides.Count > 0)
+        {
+            return CommandResult.Fail(
+                $"override_unknown: {string.Join(", ", unknownOverrides)} not found in the source argsJson; " +
+                "refusing to SAVE a partially applied override set. Fix the keys or remove them.");
+        }
+
         // Dry-run preview (default).
         if (dryRun)
         {
@@ -2216,6 +2281,8 @@ public sealed class AlgosCommand : ICommand
                 $"  source_signature:        {source.signature}\n" +
                 $"  source_group_type:       {source.groupType}\n" +
                 $"  new_name:                {finalName}\n" +
+                $"  core_type_name:          {fresh.name}\n" +
+                $"  display_name_readback:   {AlgoTypeNames.DisplayNameOf(fresh)}\n" +
                 $"  overridden_fields ({appliedOverrides.Count}): {string.Join(", ", appliedOverrides)}\n" +
                 $"  unknown_override_fields ({unknownOverrides.Count}): {string.Join(", ", unknownOverrides)}\n" +
                 $"  unknown_fields_preserved: {unknownFieldsPreserved}\n" +
@@ -2232,6 +2299,10 @@ public sealed class AlgosCommand : ICommand
                     SourceSignature = source.signature,
                     SourceGroupType = source.groupType.ToString(),
                     NewName = finalName,
+                    CoreTypeName = fresh.name,
+                    Description = fresh.description,
+                    // What list / duplicate detection will read back for the new row.
+                    DisplayNameReadback = AlgoTypeNames.DisplayNameOf(fresh),
                     OverriddenFields = appliedOverrides,
                     UnknownOverrideFields = unknownOverrides,
                     UnknownFieldsPreserved = unknownFieldsPreserved,
@@ -2259,6 +2330,8 @@ public sealed class AlgosCommand : ICommand
                 Server = conn.Name,
                 Success = true,
                 NewName = finalName,
+                CoreTypeName = fresh.name,
+                DuplicateName = duplicate?.id,
                 PresetSource = presetSource,
                 SourceAlgoId = source.id,
                 OverriddenFields = appliedOverrides,
@@ -2268,6 +2341,62 @@ public sealed class AlgosCommand : ICommand
                 Notification = notif.msgString,
             });
     }
+
+    /// <summary>
+    /// A display name the client would not treat as a label: an
+    /// <c>mt-algo-*-lbl</c> localization key (ignored by
+    /// <see cref="AlgoTypeNames.DisplayNameOf"/>) or any other <c>mt-algo-</c>
+    /// literal (hidden by the list view's ResolveDisplayName). Stored in
+    /// description it would be invisible, so duplicate detection and listing
+    /// could not see it.
+    /// </summary>
+    private static bool IsReservedDisplayName(string name)
+        => AlgoTypeNames.IsHiddenLabel(name)
+           || AlgoTypeNames.IsCoreTypeNameIgnoreCase(name)
+           || AlgoTypeNames.IsFlagShaped(name);
+
+    /// <summary>
+    /// Write a user label so <see cref="AlgoTypeNames.DisplayNameOf"/> reads it
+    /// back: sets <c>description</c>, and the <c>info</c> argument when the
+    /// row's argsJson already has one (info outranks description, so a stale
+    /// info would shadow the label). Never adds an <c>info</c> key that is not
+    /// there — synthetic argument keys break start on MTCore 0.7.24554 (#44).
+    /// </summary>
+    private static void SetDisplayLabel(AlgorithmData algo, string label)
+    {
+        algo.description = label;
+        string? infoKey = AlgorithmStore.ParseConfig(algo)?.Parameters?
+            .FirstOrDefault(p => string.Equals(p.Key, "info", StringComparison.OrdinalIgnoreCase))?.Key;
+        if (infoKey != null)
+            AlgorithmStore.UpdateParameter(algo, infoKey, label);
+    }
+
+    /// <summary>
+    /// The SAVE request <c>algos rename</c> sends: a copy of <paramref name="algo"/>
+    /// whose label (description + existing info argument) is <paramref name="newName"/>
+    /// and whose <c>name</c> is re-canonicalised to the core type name for its
+    /// signature (repairs a row whose name was overwritten by an old rename).
+    /// Public for handler-level tests (no InternalsVisibleTo).
+    /// </summary>
+    public static AlgorithmData BuildRenameRequest(AlgorithmData algo, string newName)
+    {
+        var request = new AlgorithmData(algo);
+        // UpdateParameter refuses a running algo; the label lives in the
+        // request copy only, so clear the flag for the edit and restore it.
+        bool wasRunning = request.isRunning;
+        request.isRunning = false;
+        SetDisplayLabel(request, newName);
+        request.isRunning = wasRunning;
+
+        string? typeName = AlgoTypeNames.Resolve(algo.signature);
+        if (typeName != null)
+            request.name = typeName;
+        return request;
+    }
+
+    private static string ReservedDisplayNameError(string name)
+        => $"reserved_name: '{name}' is reserved (an mt-algo-* localization/synthetic value, a core type name, " +
+           "or a flag-shaped value); choose a user label.";
 
     /// <summary>
     /// Count the arguments in <paramref name="fresh"/>'s argsJson whose names
@@ -2327,64 +2456,141 @@ public sealed class AlgosCommand : ICommand
     // name and argsJson (the latter serialized verbatim from the template's args
     // object). Caller treats the returned AlgorithmData exactly like a source
     // cloned from AlgoStore — same downstream pipeline.
+    /// <summary>
+    /// Bundled-template search paths; null means the default candidates above.
+    /// Settable so handler tests can point create at a synthetic (stale /
+    /// partial) template file instead of whatever is on the machine.
+    /// </summary>
+    public IReadOnlyList<string>? BundledTemplatePaths { get; set; }
+
+    private static IReadOnlyList<string> DefaultBundledTemplatePaths() => new[]
+    {
+        System.IO.Path.Combine(AppContext.BaseDirectory, "algorithms.json"),
+        System.IO.Path.Combine(AppContext.BaseDirectory, "algoConfigs.json"),
+        System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "algorithms.json"),
+        System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "algoConfigs.json"),
+        System.IO.Path.Combine(System.IO.Path.GetTempPath(), "algorithms.json"),
+        System.IO.Path.Combine(System.IO.Path.GetTempPath(), "algoConfigs.json"),
+    };
+
+    /// <summary>
+    /// True when <paramref name="arguments"/> contains at least one real
+    /// parameter value. A template with only an empty object, an
+    /// <c>Arguments</c> property whose values are all null, or only the
+    /// display-label <c>info</c> entry has nothing the core can start.
+    /// </summary>
+    private static bool HasUsableArgumentPayload(JObject arguments)
+    {
+        foreach (JProperty prop in arguments.Properties())
+        {
+            if (string.Equals(prop.Name, "info", StringComparison.OrdinalIgnoreCase)) continue;
+            // Only Arguments.<key> objects are parameters; a scalar is not a
+            // parameter the config parser can consume.
+            if (prop.Value is not JObject field) continue;
+            int argumentType = field["argumentType"]?.Type == JTokenType.Integer
+                ? field["argumentType"]!.Value<int>()
+                : 0;
+            // Layout separators / group headers are excluded by ParseConfig
+            // and do not make a template executable.
+            if (argumentType is 98 or 99 or 100) continue;
+            JToken? value = field["value"];
+            if (value == null || value.Type == JTokenType.Null) continue;
+            if (value.Type == JTokenType.String && string.IsNullOrWhiteSpace(value.Value<string>())) continue;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Parses a source's argsJson and returns whether it has a usable
+    /// Arguments payload. A malformed argsJson is not usable.
+    /// </summary>
+    private static bool TryGetUsableArgumentPayload(AlgorithmData source, out JObject? arguments)
+    {
+        arguments = null;
+        if (string.IsNullOrWhiteSpace(source.argsJson)) return false;
+        try
+        {
+            if (JObject.Parse(source.argsJson)["Arguments"] is not JObject parsed) return false;
+            arguments = parsed;
+            return HasUsableArgumentPayload(parsed);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static AlgorithmData? TryLoadAlgoTemplateFromConfig(
-        AlgorithmGroupType wantGroupType, string? sigFilter, out string? configPath)
+        IReadOnlyList<string>? paths, AlgorithmGroupType wantGroupType, string? sigFilter, out string? configPath)
     {
         configPath = null;
-        string[] candidates = new[]
-        {
-            System.IO.Path.Combine(AppContext.BaseDirectory, "algorithms.json"),
-            System.IO.Path.Combine(AppContext.BaseDirectory, "algoConfigs.json"),
-            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "algorithms.json"),
-            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "algoConfigs.json"),
-            System.IO.Path.Combine(System.IO.Path.GetTempPath(), "algorithms.json"),
-            System.IO.Path.Combine(System.IO.Path.GetTempPath(), "algoConfigs.json"),
-        };
         string? found = null;
-        foreach (var c in candidates) { if (System.IO.File.Exists(c)) { found = c; break; } }
+        foreach (var c in paths ?? DefaultBundledTemplatePaths()) { if (System.IO.File.Exists(c)) { found = c; break; } }
         if (found == null) { return null; }
 
         try
         {
-            string json = System.IO.File.ReadAllText(found);
-            JObject obj = JObject.Parse(json);
-            JArray? algos = obj["algorithms"] as JArray;
-            if (algos == null) { return null; }
-
-            foreach (JToken token in algos)
-            {
-                if (token is not JObject t) continue;
-                int groupTypeInt = t["groupType"]?.Value<int>() ?? -1;
-                if ((int)wantGroupType != groupTypeInt) continue;
-                if (sigFilter != null)
-                {
-                    string templateSig = t["signature"]?.Value<string>() ?? "";
-                    if (!string.Equals(templateSig, sigFilter, StringComparison.OrdinalIgnoreCase)) continue;
-                }
-
-                // Materialise as AlgorithmData. argsJson is the serialized form
-                // of the template's 'args' object; AlgorithmDialogVE in the
-                // vendor UI deserializes the same shape via JsonConvert.
-                var data = new AlgorithmData
-                {
-                    id = -1,
-                    name = t["name"]?.Value<string>() ?? "Template",
-                    signature = t["signature"]?.Value<string>() ?? "",
-                    groupType = (AlgorithmGroupType)groupTypeInt,
-                    isTradingAlgo = t["isTradingAlgo"]?.Value<bool>() ?? false,
-                    description = t["description"]?.Value<string>() ?? "",
-                    argsJson = (t["args"] as JObject)?.ToString(Newtonsoft.Json.Formatting.None) ?? "{}",
-                    isRunning = false,
-                    isProcessing = false,
-                };
-                configPath = found;
-                return data;
-            }
+            AlgorithmData? data = SelectBundledTemplate(JObject.Parse(System.IO.File.ReadAllText(found)), wantGroupType, sigFilter);
+            if (data != null) configPath = found;
+            return data;
         }
         catch
         {
             // Best-effort. If the file is corrupt the caller falls through to
             // its existing template_not_available error.
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Pick the bundled template for <paramref name="wantGroupType"/> (and
+    /// <paramref name="sigFilter"/> when given) from a parsed algoConfigs /
+    /// algorithms JSON root. Fails closed: an entry whose signature is missing
+    /// or unknown, or whose name is missing, the "Template" placeholder, or not
+    /// the exact core type name for its signature, is never used — a stale or
+    /// partial file yields null (template_not_available), never a fabricated
+    /// template. Public for tests (no InternalsVisibleTo).
+    /// </summary>
+    public static AlgorithmData? SelectBundledTemplate(JObject root, AlgorithmGroupType wantGroupType, string? sigFilter)
+    {
+        if (root["algorithms"] is not JArray algos) return null;
+
+        foreach (JToken token in algos)
+        {
+            if (token is not JObject t) continue;
+            int groupTypeInt = t["groupType"]?.Type == JTokenType.Integer ? t["groupType"]!.Value<int>() : -1;
+            if ((int)wantGroupType != groupTypeInt) continue;
+
+            string? signature = t["signature"]?.Type == JTokenType.String ? t["signature"]!.Value<string>()?.Trim() : null;
+            string? name = t["name"]?.Type == JTokenType.String ? t["name"]!.Value<string>()?.Trim() : null;
+            if (string.IsNullOrEmpty(signature) || string.IsNullOrEmpty(name)) continue;
+            if (string.Equals(name, "Template", StringComparison.OrdinalIgnoreCase)) continue;
+            if (sigFilter != null && !string.Equals(signature, sigFilter, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!AlgoTypeNames.IsSignatureOf(wantGroupType, signature)) continue;
+            if (!string.Equals(AlgoTypeNames.Resolve(signature), name, StringComparison.Ordinal)) continue;
+            // A template with no usable argument payload is not a template:
+            // materialising it as "{}" would reach SAVE and create a row the
+            // core cannot start. Fail closed and let the caller use --source-id.
+            if (t["args"] is not JObject templateArgs ||
+                templateArgs["Arguments"] is not JObject templateArguments ||
+                !HasUsableArgumentPayload(templateArguments)) continue;
+
+            // Materialise as AlgorithmData. argsJson is the serialized form
+            // of the template's 'args' object; AlgorithmDialogVE in the
+            // vendor UI deserializes the same shape via JsonConvert.
+            return new AlgorithmData
+            {
+                id = -1,
+                name = name,
+                signature = signature,
+                groupType = (AlgorithmGroupType)groupTypeInt,
+                isTradingAlgo = t["isTradingAlgo"]?.Value<bool>() ?? false,
+                description = t["description"]?.Value<string>() ?? "",
+                argsJson = templateArgs.ToString(Newtonsoft.Json.Formatting.None),
+                isRunning = false,
+                isProcessing = false,
+            };
         }
         return null;
     }
@@ -2482,13 +2688,12 @@ public sealed class AlgosCommand : ICommand
                           || (int)algo.marketType == 0;
         bool   isTradingAlgo = algo.isTradingAlgo;
 
-        // SG/SHOTS (and the 0.7.24554 SHOT_DETECT) algorithms are market
-        // scanners. The parent algo row can stay symbol-less while the per-market
-        // work happens underneath the group, so do not apply the single-symbol
-        // silent-init heuristic to them.
-        bool isShotGroup = string.Equals(algo.signature, "SG", StringComparison.OrdinalIgnoreCase)
-                        || algo.groupType == AlgorithmGroupType.SHOTS
-                        || algo.groupType == AlgorithmGroupType.SHOT_DETECT;
+        // Group signatures (SG/VG/AG/BG/DG, legacy DSG) are market scanners. The parent
+        // algo row can stay symbol-less while the per-market work happens
+        // underneath the group, so do not apply the single-symbol silent-init
+        // heuristic to them. Keyed on signature, not groupType: single VA/AV/
+        // BA/SA share their group's groupType and must still be checked.
+        bool isShotGroup = AlgoTypeNames.IsScannerSignature(algo.signature);
 
         // Silent init failure pattern: a single-market trading algo reports
         // running, but no symbol/market resolved (Init failed).
@@ -2509,7 +2714,7 @@ public sealed class AlgosCommand : ICommand
         if (!symEmpty)                           evidence.Add($"symbol={algo.symbol}");
         if (!mktUnknown && !symEmpty)            evidence.Add($"market={marketStr}");
         if (algo.isRunning && isShotGroup && (symEmpty || mktUnknown))
-                                                  evidence.Add("SG scanner: parent row may stay symbol/market unresolved while running");
+                                                  evidence.Add($"{algo.signature} scanner: parent row may stay symbol/market unresolved while running");
         if (bug13Detected)                       evidence.Add("WARN: isRunning=true but symbol/market unresolved — silent init failure pattern");
         if (!algo.isRunning)                     evidence.Add("isRunning=false — algo is not running");
 
