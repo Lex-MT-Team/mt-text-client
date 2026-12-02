@@ -971,12 +971,7 @@ public sealed class OrdersCommand : ICommand
             return CommandResult.Fail($"[{conn.Name}] ⚠ Set {symbol} leverage to {leverage}x? Re-run with --confirm.");
         }
 
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
         // Bybit rejects a single CROSS-typed leverage request on an isolated-margin account
         // ("Leverage CROSS isn't available"); the native client sets Bybit leverage through the
@@ -990,12 +985,10 @@ public sealed class OrdersCommand : ICommand
             return CommandResult.Ok($"[{conn.Name}] Set leverage {symbol} {leverage}x: sent (timed out).");
         }
 
-        // Bybit refuses a request for the leverage it already has ("leverage not modified", or
-        // "Illegal category" from some core builds). Always send — the cached leverage can lag —
-        // and turn only that refusal into a no-op success. Binance's "No need to change leverage"
-        // is NOT treated this way: live tests showed the core return it for a value that differed
-        // from the real one, so accepting it would hide real failures.
-        if (!notification.IsOk && IsAlreadyAtLeverage(conn, symbol, marketType, leverage, notification.msgString))
+        // Bybit refuses a request for the leverage it already has with "leverage not modified".
+        // Always send — the cached leverage can lag — and turn only that refusal into a no-op
+        // success.
+        if (!notification.IsOk && IsAlreadyAtLeverage(conn.Profile.Exchange, notification.msgString))
         {
             return AlreadyAtLeverage(conn, symbol, leverage);
         }
@@ -1006,32 +999,25 @@ public sealed class OrdersCommand : ICommand
             : CommandResult.Fail($"[{conn.Name}] Set leverage FAILED — {notification.notificationCode}: {notification}");
     }
 
-    internal const string BYBIT_LEVERAGE_NOT_MODIFIED = "leverage not modified";
-    internal const string BYBIT_ILLEGAL_CATEGORY = "Illegal category";
+    public const string BYBIT_LEVERAGE_NOT_MODIFIED = "leverage not modified";
 
-    private static bool IsAlreadyAtLeverage(
-        CoreConnection conn, string symbol, MarketType marketType, short leverage, string? message)
+    /// <summary>
+    /// Market for a derivatives-only request (leverage, margin type, position mode, position
+    /// margin). The trade-pair lookup is keyed by symbol only, so a symbol listed on both SPOT
+    /// and FUTURES (BTCUSDT) returns whichever market loaded last. A SPOT leverage request made
+    /// Binance answer "No need to change leverage" and Bybit answer "Illegal category",
+    /// intermittently. Use the looked-up market only when it is DELIVERY (coin-margined
+    /// symbols), and FUTURES otherwise — the same default leverage_info uses.
+    /// </summary>
+    public static MarketType DerivativesMarketFor(MarketType? lookedUp)
     {
-        if (conn.Profile.Exchange != ExchangeType.BYBIT || string.IsNullOrEmpty(message))
-        {
-            return false;
-        }
+        return lookedUp == MarketType.DELIVERY ? MarketType.DELIVERY : MarketType.FUTURES;
+    }
 
-        if (message.Contains(BYBIT_LEVERAGE_NOT_MODIFIED, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        // "Illegal category" is ambiguous on its own; require the cached CROSS leverage
-        // (accurate on Bybit) to already equal the target.
-        if (message.Contains(BYBIT_ILLEGAL_CATEGORY, StringComparison.OrdinalIgnoreCase) &&
-            conn.ForceRefreshLeverageInfo(timeoutMs: 2_000))
-        {
-            LeverageInfoSnapshot info = conn.ExchangeInfoStore.GetLeverageInfo(symbol, marketType);
-            return info.Leverages.TryGetValue(LeverageType.CROSS, out int cross) && cross == leverage;
-        }
-
-        return false;
+    public static bool IsAlreadyAtLeverage(ExchangeType exchange, string? message)
+    {
+        return exchange == ExchangeType.BYBIT && !string.IsNullOrEmpty(message) &&
+            message.Contains(BYBIT_LEVERAGE_NOT_MODIFIED, StringComparison.OrdinalIgnoreCase);
     }
 
     private static CommandResult AlreadyAtLeverage(CoreConnection conn, string symbol, short leverage)
@@ -1064,12 +1050,7 @@ public sealed class OrdersCommand : ICommand
             return CommandResult.Fail($"[{conn.Name}] ⚠ Set {symbol} margin type to {marginType}? Re-run with --confirm.");
         }
 
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
         string? notification = conn.ModifyMarginType(marketType, symbol, marginType);
 
@@ -1106,12 +1087,7 @@ public sealed class OrdersCommand : ICommand
             return CommandResult.Fail($"[{conn.Name}] ⚠ Set {symbol} position mode to {mode}? Re-run with --confirm.");
         }
 
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
         string? notification = conn.SetPositionMode(marketType, symbol, mode);
 
@@ -1148,12 +1124,7 @@ public sealed class OrdersCommand : ICommand
         }
 
         string? symbol = args[0].ToUpperInvariant();
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
         string? notification = conn.GetPositionMode(marketType, symbol);
 
@@ -1330,12 +1301,7 @@ public sealed class OrdersCommand : ICommand
                 $"[{conn.Name}] ⚠ {action} {amount} margin on {symbol} {posSide}? Re-run with --confirm.");
         }
 
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
         NotificationMessageData? notification = conn.ChangePositionMargin(
             marketType, symbol, posSide, amount, isAdd);
