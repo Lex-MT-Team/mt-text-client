@@ -4,7 +4,7 @@ This file describes the architecture, build conventions, and contribution guidel
 
 ## What this is
 
-`MTTextClient` is a single .NET 8.0 executable (C#, ~24 kloc) that talks to MoonTrader Core (MTCore) over encrypted UDP (LiteNetLib + AES-256 derived from a per-profile client token). It exposes the same surface three ways, selected at argv-parse time in [Program.cs](Program.cs):
+`MTTextClient` is a single .NET 8.0 executable (C#, ~32,500 lines of production C#) that talks to MoonTrader Core (MTCore) over encrypted UDP (LiteNetLib + AES-256 derived from a per-profile client token). It exposes the same surface three ways, selected at argv-parse time in [Program.cs](Program.cs):
 
 - **Interactive REPL** — `dotnet run` (no args).
 - **One-shot CLI** — `dotnet run -- <cmd>` (e.g. `dotnet run -- algos list`).
@@ -97,11 +97,12 @@ LiveTrade tests place LIMIT orders at or near market so they actually fill, and 
 
 ## Vendor libs — `lib/` layout + fetch-at-build
 
-`MTShared.dll` and `LiteNetLib.dll` are restored automatically from the public
-MoonTrader CDN before reference resolution. `lib/vendor.json` pins release
-0.7.25589, archive hashes, and final DLL hashes for macOS x64/ARM64, Linux
-x64/ARM64, and Windows x64. All four projects use `lib/<rid>/`; there is no
-committed DLL fallback. Python 3.9+ is required on every build host.
+`MTShared.dll` and `LiteNetLib.dll` are resolved from the committed,
+hash-verified `lib/<rid>/` pair; `fetch_vendor_libs.py` can also restore them
+from the public MoonTrader CDN when the pinned archives are available.
+`lib/vendor.json` pins release 0.7.26262, archive hashes, and final DLL hashes
+for macOS x64/ARM64, Linux x64/ARM64, and Windows x64. All four projects use
+`lib/<rid>/`. Python 3.9+ is required on every build host.
 
 The build detects its OS and process architecture. `RuntimeIdentifier`,
 `MTC_VENDOR_RID`, or the explicit `MTCoreVendorRid` property can select a target.
@@ -109,7 +110,7 @@ Use `-p:VendorOffline=true` to require verified cached files. A version upgrade
 changes the pin and corresponding protocol code together; ordinary builds do
 not silently adopt a newer CDN release.
 
-`BouncyCastle.Cryptography` is pinned to `2.0.0` — it is the AES256
+`BouncyCastle.Cryptography` is pinned to `2.7.0` — it is the AES256
 implementation that `MTShared.dll`'s crypto path resolves to.
 `Static/BouncyCastleVersionPinTests.cs` enforces the pin at runtime. Do not
 bump without verifying the wire-protocol crypto path still loads.

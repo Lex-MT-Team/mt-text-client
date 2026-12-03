@@ -247,7 +247,7 @@ public sealed class OrdersCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Cancel order {clientOrderId}: sent (response timed out).");
+            return VendorReply.Unconfirmed($"[{conn.Name}] Cancel order {clientOrderId}");
         }
 
         return notification.IsOk
@@ -265,7 +265,13 @@ public sealed class OrdersCommand : ICommand
         }
 
         string? symbol = args.Length > 0 ? args[0] : null;
-        conn.ForceRefreshOrders();
+        if (!conn.ForceRefreshOrders(5_000))
+        {
+            return CommandResult.Fail(
+                $"[{conn.Name}] orders cancel-all read_failed: no order list arrived within the read " +
+                "window; no request was sent. A failed read is not an empty book.",
+                "read_failed");
+        }
         IReadOnlyList<OrderSnapshot>? activeOrders = conn.AccountStore.GetOrders(activeOnly: true);
         int orderCount = activeOrders.Count;
 
@@ -297,6 +303,9 @@ public sealed class OrdersCommand : ICommand
 
         // Cancel for each market type that has active orders
         var results = new List<string>();
+        int applied = 0;
+        int timedOut = 0;
+        int rejected = 0;
         foreach (MarketType mt in marketTypes)
         {
             NotificationMessageData? notification = conn.CancelAllOrders(
@@ -304,21 +313,36 @@ public sealed class OrdersCommand : ICommand
 
             if (notification == null)
             {
-                results.Add($"  {mt}: sent (response timed out)");
+                timedOut++;
+                results.Add($"  {mt}: sent (timed out)");
             }
             else if (notification.IsOk)
             {
+                applied++;
                 results.Add($"  {mt}: CANCELLED ✓");
             }
             else
             {
+                rejected++;
                 results.Add($"  {mt}: FAILED — {notification}");
             }
         }
 
-        return CommandResult.Ok(
+        BulkWriteSummary summary = BulkWriteSummary.Create(
+            requested: marketTypes.Count,
+            applied: applied,
+            unconfirmed: timedOut,
+            rejected: rejected,
+            unchanged: 0);
+        return summary.ToResult(
             $"[{conn.Name}] Cancel-all results:\n{string.Join("\n", results)}",
-            new { Server = conn.Name, Symbol = symbol ?? "ALL", Action = "CANCEL_ALL", MarketTypes = MarketTypesToStrings(marketTypes) });
+            new
+            {
+                Server = conn.Name,
+                Symbol = symbol ?? "ALL",
+                Action = "CANCEL_ALL",
+                MarketTypes = MarketTypesToStrings(marketTypes),
+            });
     }
 
     private CommandResult ClosePosition(string[] args, string? targetProfile, bool confirmed)
@@ -391,7 +415,7 @@ public sealed class OrdersCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Close {symbol}: sent (response timed out).");
+            return VendorReply.Unconfirmed($"[{conn.Name}] Close {symbol} ({percentage}%)");
         }
 
         return notification.IsOk
@@ -408,6 +432,13 @@ public sealed class OrdersCommand : ICommand
             return error!;
         }
 
+        if (!conn.ForceRefreshAccount(5_000))
+        {
+            return CommandResult.Fail(
+                $"[{conn.Name}] orders close-all read_failed: no account snapshot arrived within the " +
+                "read window; no request was sent. A failed read is not an empty position book.",
+                "read_failed");
+        }
         IReadOnlyList<PositionSnapshot>? positions = conn.AccountStore.GetPositions(openOnly: true);
         if (positions.Count == 0)
         {
@@ -431,6 +462,9 @@ public sealed class OrdersCommand : ICommand
         }
 
         var results = new List<string>();
+        int applied = 0;
+        int timedOut = 0;
+        int rejected = 0;
         foreach (PositionSnapshot position in positions)
         {
             var posData = new PositionData
@@ -454,33 +488,84 @@ public sealed class OrdersCommand : ICommand
 
             if (notification == null)
             {
+                timedOut++;
                 results.Add($"  {position.Symbol}: sent (timed out)");
             }
             else if (notification.IsOk)
             {
+                applied++;
                 results.Add($"  {position.Symbol}: CLOSED ✓");
             }
             else
             {
+                rejected++;
                 results.Add($"  {position.Symbol}: FAILED — {notification}");
             }
         }
 
-        return CommandResult.Ok(
+        BulkWriteSummary summary = BulkWriteSummary.Create(
+            requested: positions.Count,
+            applied: applied,
+            unconfirmed: timedOut,
+            rejected: rejected,
+            unchanged: 0);
+        return summary.ToResult(
             $"[{conn.Name}] Close-all results:\n{string.Join("\n", results)}",
-            new { Server = conn.Name, Action = "CLOSE_ALL", Count = positions.Count });
+            new { Server = conn.Name, Action = "CLOSE_ALL" });
     }
 
     #region New Order Operations
 
+    /// <summary>
+    /// Builds the <see cref="OrderRequestData"/> that <c>orders place</c> sends. Extracted so a
+    /// unit test can drive the client's own builder and round-trip its output through the pinned
+    /// vendor serializer instead of hand-constructing a request the client never sends.
+    /// <para>
+    /// <c>openTradesLimitSettings</c> is deliberately left unset: the client sends the default
+    /// struct (<c>isOn=false</c>, <c>scope=0</c>, <c>maxOpenTrades=0</c>), which is not the same
+    /// value as the vendor's named <c>OpenTradesLimitSettings.OFF</c> (<c>maxOpenTrades=1</c>).
+    /// The block is still written on the wire because the serializer writes it unconditionally.
+    /// </para>
+    /// </summary>
+    public static OrderRequestData BuildOrderRequest(
+        ExchangeType exchangeType,
+        MarketType marketType,
+        string symbol,
+        OrderSideType side,
+        decimal qty,
+        decimal price,
+        PositionSide positionSide,
+        bool reduceOnly,
+        OrderType orderType,
+        bool emulated,
+        bool iceberg)
+    {
+        return new OrderRequestData
+        {
+            exchangeType = exchangeType,
+            marketType = marketType,
+            symbol = symbol,
+            orderSideType = side,
+            qty = qty,
+            price = price,
+            positionSide = positionSide,
+            useReduceOnly = reduceOnly,
+            orderSettings = new OrderSettings
+            {
+                clientOrderType = orderType == OrderType.MARKET
+                    ? ClientOrderType.MARKET
+                    : ClientOrderType.LIMIT,
+                isEmulationOn = emulated,
+                isIceberg = iceberg,
+            }
+        };
+    }
+
     private CommandResult PlaceOrder(string[] args, string? targetProfile, bool confirmed)
     {
-        CoreConnection? conn = ResolveConnection(targetProfile, out CommandResult? error);
-        if (conn == null)
-        {
-            return error!;
-        }
-
+        // Argument validation runs BEFORE connection resolution on purpose:
+        // an invalid order type must fail as invalid_order_type even when no
+        // profile is connected, and must never reach the wire.
         // orders place <symbol> <side> <qty> [price] [--type LIMIT|MARKET] [--tif GTC|IOC|FOK]
         if (args.Length < 3)
         {
@@ -496,22 +581,33 @@ public sealed class OrdersCommand : ICommand
 
         string? symbol = args[0].ToUpperInvariant();
 
-        if (!Enum.TryParse<OrderSideType>(args[1].ToUpperInvariant(), out OrderSideType side))
+        if (!OrderArgParser.TryParseOrderSide(args[1], out OrderSideType side,
+                out string? sideCode, out string? sideError))
         {
-            return CommandResult.Fail($"Invalid side: {args[1]}. Use BUY or SELL.");
+            return CommandResult.Fail(OrderArgParser.FormatError(sideCode, sideError), sideCode);
         }
 
         if (!decimal.TryParse(args[2], System.Globalization.NumberStyles.Float,
             System.Globalization.CultureInfo.InvariantCulture, out decimal qty) || qty <= 0)
         {
-            return CommandResult.Fail($"Invalid quantity: {args[2]}");
+            return CommandResult.Fail($"invalid_quantity: '{args[2]}' is not a positive number.", "invalid_quantity");
         }
 
         decimal price = 0;
         int nextArg = 3;
-        if (args.Length > 3 && decimal.TryParse(args[3], System.Globalization.NumberStyles.Float,
-            System.Globalization.CultureInfo.InvariantCulture, out decimal parsedPrice))
+        if (args.Length > 3 && !args[3].StartsWith("--", StringComparison.Ordinal))
         {
+            if (!decimal.TryParse(args[3], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out decimal parsedPrice))
+            {
+                // Previously an unparseable price fell through to price=0, which
+                // silently downgraded a limit order to a MARKET order at the
+                // venue. Reject it instead.
+                return CommandResult.Fail(
+                    $"invalid_price: '{args[3]}' is not a number. Omit the price for a MARKET order, " +
+                    "or pass a decimal limit price.",
+                    "invalid_price");
+            }
             price = parsedPrice;
             nextArg = 4;
         }
@@ -542,17 +638,21 @@ public sealed class OrdersCommand : ICommand
         {
             if (args[i].Equals("--type", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
-                if (Enum.TryParse<OrderType>(args[++i].ToUpperInvariant(), out OrderType ot))
+                if (!OrderArgParser.TryParsePlaceOrderType(args[++i], out OrderType ot,
+                        out string? typeCode, out string? typeError))
                 {
-                    orderType = ot;
+                    return CommandResult.Fail(OrderArgParser.FormatError(typeCode, typeError), typeCode);
                 }
+                orderType = ot;
             }
             else if (args[i].Equals("--tif", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
-                if (Enum.TryParse<TimeInForce>(args[++i].ToUpperInvariant(), out TimeInForce t))
+                if (!OrderArgParser.TryParseTimeInForce(args[++i], out TimeInForce t,
+                        out string? tifCode, out string? tifError))
                 {
-                    tif = t;
+                    return CommandResult.Fail(OrderArgParser.FormatError(tifCode, tifError), tifCode);
                 }
+                tif = t;
             }
             else if (args[i].Equals("--reduce-only", StringComparison.OrdinalIgnoreCase))
             {
@@ -560,11 +660,13 @@ public sealed class OrdersCommand : ICommand
             }
             else if (args[i].Equals("--position-side", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
-                if (Enum.TryParse<PositionSide>(args[++i].ToUpperInvariant(), out PositionSide ps))
+                if (!OrderArgParser.TryParsePositionSide(args[++i], out PositionSide ps,
+                        out string? psCode, out string? psError))
                 {
-                    positionSideOverride = ps;
-                    hasPositionSideOverride = true;
+                    return CommandResult.Fail(OrderArgParser.FormatError(psCode, psError), psCode);
                 }
+                positionSideOverride = ps;
+                hasPositionSideOverride = true;
             }
             else if (args[i].Equals("--emulated", StringComparison.OrdinalIgnoreCase))
             {
@@ -576,11 +678,13 @@ public sealed class OrdersCommand : ICommand
             }
             else if (args[i].Equals("--market", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
-                if (Enum.TryParse<MarketType>(args[++i].ToUpperInvariant(), out MarketType mt))
+                if (!OrderArgParser.TryParseMarketType(args[++i], out MarketType mt,
+                        out string? mtCode, out string? mtError))
                 {
-                    marketOverride = mt;
-                    hasMarketOverride = true;
+                    return CommandResult.Fail(OrderArgParser.FormatError(mtCode, mtError), mtCode);
                 }
+                marketOverride = mt;
+                hasMarketOverride = true;
             }
             else if (args[i].Equals("--client-order-id", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
@@ -593,7 +697,11 @@ public sealed class OrdersCommand : ICommand
             }
             else if (args[i].Equals("--tp-type", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
-                Enum.TryParse(args[++i].ToUpperInvariant(), out tpType);
+                if (!OrderArgParser.TryParseTpslOrderType(args[++i], "--tp-type", out tpType,
+                        out string? tpCode, out string? tpError))
+                {
+                    return CommandResult.Fail(OrderArgParser.FormatError(tpCode, tpError), tpCode);
+                }
             }
             else if (args[i].Equals("--sl-percent", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
@@ -602,7 +710,11 @@ public sealed class OrdersCommand : ICommand
             }
             else if (args[i].Equals("--sl-type", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
-                Enum.TryParse(args[++i].ToUpperInvariant(), out slType);
+                if (!OrderArgParser.TryParseTpslOrderType(args[++i], "--sl-type", out slType,
+                        out string? slCode, out string? slError))
+                {
+                    return CommandResult.Fail(OrderArgParser.FormatError(slCode, slError), slCode);
+                }
             }
             else if (args[i].Equals("--trailing-stop", StringComparison.OrdinalIgnoreCase))
             {
@@ -613,8 +725,24 @@ public sealed class OrdersCommand : ICommand
                 float.TryParse(args[++i], System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out trailingSpread);
             }
+            else if (args[i].StartsWith("--", StringComparison.Ordinal))
+            {
+                // A flag with a missing value used to fall through silently
+                // (e.g. a trailing "--type" left orderType at its default).
+                return CommandResult.Fail(
+                    $"invalid_argument: unknown or incomplete flag '{args[i]}' for orders place. " +
+                    "Known: --type --tif --reduce-only --position-side --emulated --iceberg --market " +
+                    "--client-order-id --tp-percent --tp-type --sl-percent --sl-type --trailing-stop --trailing-spread",
+                    "invalid_argument");
+            }
         }
 
+        // All argument validation passed — now it is safe to touch a connection.
+        CoreConnection? conn = ResolveConnection(targetProfile, out CommandResult? error);
+        if (conn == null)
+        {
+            return error!;
+        }
         // Determine market type.  Explicit --market wins outright; otherwise fall back
         // to the cached pair-info, with FUTURES as the default when the symbol isn't
         // in the exchange-info store yet.
@@ -715,29 +843,14 @@ public sealed class OrdersCommand : ICommand
                 $"  Re-run with --confirm flag.");
         }
 
-        // MTCore 0.7.26721 added OrderRequestData.maxOrderBufferType/maxOrderBuffer (serialized
-        // after orderAutoAdjustment). Left at their defaults ((byte)0 / 0f) to match the native
-        // manual-order paths (BotClient CommandAddOrder, MoonTrader OrderFormVE), which never set
-        // them; the buffer only applies alongside orderAutoAdjustment, which we also leave off.
-        var orderRequest = new OrderRequestData
-        {
-            exchangeType = conn.Profile.Exchange,
-            marketType = marketType,
-            symbol = symbol,
-            orderSideType = side,
-            qty = qty,
-            price = price,
-            positionSide = positionSide,
-            useReduceOnly = reduceOnly,
-            orderSettings = new OrderSettings
-            {
-                clientOrderType = orderType == OrderType.MARKET
-                    ? ClientOrderType.MARKET
-                    : ClientOrderType.LIMIT,
-                isEmulationOn = emulated,
-                isIceberg = iceberg,
-            }
-        };
+        // MTCore 0.7.26721+ added OrderRequestData.maxOrderBufferType/maxOrderBuffer
+        // (serialized after orderAutoAdjustment). BuildOrderRequest leaves them at their
+        // defaults ((byte)0 / 0f) to match the native manual-order paths (BotClient
+        // CommandAddOrder, MoonTrader OrderFormVE), which never set them; the buffer only
+        // applies alongside orderAutoAdjustment, which we also leave off.
+        var orderRequest = BuildOrderRequest(
+            conn.Profile.Exchange, marketType, symbol, side, qty, price,
+            positionSide, reduceOnly, orderType, emulated, iceberg);
 
         // Attach TPSL settings inline when the caller asked for them. Setting
         // takeProfitSettings.isOn / stopLossSettings.isOn = true is what
@@ -825,7 +938,52 @@ public sealed class OrdersCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Place {side} {qty} {symbol}: sent (response timed out).");
+            // The reply may have been lost after Core accepted the order. A
+            // fresh active-order read can prove acceptance for a limit order;
+            // for a market fill there is no active row, so stay unconfirmed.
+            bool readBack = conn.ForceRefreshOrders(timeoutMs: 1_500);
+            IReadOnlyList<OrderSnapshot> after =
+                conn.AccountStore.GetOrders(activeOnly: true) ?? Array.Empty<OrderSnapshot>();
+            var newOrders = new List<OrderSnapshot>();
+            foreach (OrderSnapshot o in after)
+            {
+                if (!preIds.Contains(o.ClientOrderId ?? string.Empty))
+                {
+                    newOrders.Add(o);
+                }
+            }
+
+            if (readBack && !string.IsNullOrEmpty(orderRequest.clientOrderId))
+            {
+                foreach (OrderSnapshot o in newOrders)
+                {
+                    if (string.Equals(o.ClientOrderId, orderRequest.clientOrderId,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        return CommandResult.Ok(
+                            $"[{conn.Name}] Place {side} {qty} {symbol}: no reply, but order " +
+                            $"{o.ClientOrderId} is live in the order book — accepted; " +
+                            "confirm fill state with `account orders`.",
+                            new
+                            {
+                                Server = conn.Name,
+                                Symbol = symbol,
+                                Side = side.ToString(),
+                                ClientOrderId = o.ClientOrderId,
+                                ReadBack = "active_order",
+                            });
+                    }
+                }
+            }
+
+            string detail = !readBack
+                ? "the order-book read-back did not complete."
+                : newOrders.Count == 0
+                    ? "no new active order was observed (a market order may have filled)."
+                    : $"{newOrders.Count} new active orders were observed; none can be attributed.";
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] Place {side} {qty} {symbol}",
+                detail: detail);
         }
 
         // Best-effort coid recovery: poll up to ~1s for the new order to appear
@@ -910,7 +1068,8 @@ public sealed class OrdersCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Move order {clientOrderId} to {newPrice}: sent (response timed out).");
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] Move order {clientOrderId} to {newPrice}");
         }
 
         // Best-effort post-move id recovery. On Binance the id is preserved
@@ -982,7 +1141,7 @@ public sealed class OrdersCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Set leverage {symbol} {leverage}x: sent (timed out).");
+            return VendorReply.Unconfirmed($"[{conn.Name}] Set leverage {symbol} {leverage}x");
         }
 
         // Bybit refuses a request for the leverage it already has with "leverage not modified".
@@ -1054,13 +1213,12 @@ public sealed class OrdersCommand : ICommand
 
         string? notification = conn.ModifyMarginType(marketType, symbol, marginType);
 
-        if (notification == null)
-        {
-            return CommandResult.Ok($"[{conn.Name}] Set margin type {symbol} {marginType}: sent (timed out).");
-        }
-
-        return CommandResult.Ok($"[{conn.Name}] Set margin type {symbol} {marginType}: {notification}",
-                new { Server = conn.Name, Symbol = symbol, MarginType = marginType.ToString(), Action = "SET_MARGIN_TYPE" });
+        CommandResult classified = VendorReply.ToResult(
+            $"[{conn.Name}] Set margin type {symbol} {marginType}", notification);
+        return classified.Success
+            ? CommandResult.Ok(classified.Message,
+                new { Server = conn.Name, Symbol = symbol, MarginType = marginType.ToString(), Action = "SET_MARGIN_TYPE" })
+            : classified;
     }
 
     private CommandResult SetPositionMode(string[] args, string? targetProfile, bool confirmed)
@@ -1091,13 +1249,12 @@ public sealed class OrdersCommand : ICommand
 
         string? notification = conn.SetPositionMode(marketType, symbol, mode);
 
-        if (notification == null)
-        {
-            return CommandResult.Ok($"[{conn.Name}] Set position mode {symbol} {mode}: sent (timed out).");
-        }
-
-        return CommandResult.Ok($"[{conn.Name}] Set position mode {symbol} {mode}: {notification}",
-                new { Server = conn.Name, Symbol = symbol, Mode = mode.ToString(), Action = "SET_POSITION_MODE" });
+        CommandResult classified = VendorReply.ToResult(
+            $"[{conn.Name}] Set position mode {symbol} {mode}", notification);
+        return classified.Success
+            ? CommandResult.Ok(classified.Message,
+                new { Server = conn.Name, Symbol = symbol, Mode = mode.ToString(), Action = "SET_POSITION_MODE" })
+            : classified;
     }
 
     private CommandResult GetPositionMode(string[] args, string? targetProfile)
@@ -1212,13 +1369,9 @@ public sealed class OrdersCommand : ICommand
     private static MarketType ResolvePanicSellMarketType(
         AccountStore accountStore, ExchangeInfoStore exchangeInfoStore, string symbol)
     {
-        // Market type must match the actual open position. The pair cache
-        // (ExchangeInfoStore) is keyed by symbol only, so a symbol listed on
-        // both spot and futures (e.g. Binance VELVETUSDT) collides on one key
-        // and can resolve to the WRONG MarketType — the CORE then panic-sells
-        // an empty market and reports "There was nothing to sell". Prefer the
-        // live position's MarketType (authoritative, same as `orders close`);
-        // fall back to the pair cache, then FUTURES, when no position is open.
+        // Symbols can exist on several markets. Prefer the actual open position
+        // over the pair cache's default market; fall back to the cache, then
+        // FUTURES, when no matching position is open.
         MarketType marketType = MarketType.FUTURES;
         PositionSnapshot? openPosition = null;
         foreach (PositionSnapshot p in accountStore.GetPositions(openOnly: true))
@@ -1252,7 +1405,7 @@ public sealed class OrdersCommand : ICommand
     {
         if (notification == null)
         {
-            return CommandResult.Ok($"[{server}] Panic sell {symbol}: sent (timed out).");
+            return VendorReply.Unconfirmed($"[{server}] Panic sell {symbol}");
         }
 
         return notification.IsOk
@@ -1308,7 +1461,7 @@ public sealed class OrdersCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Change margin {symbol}: sent (timed out).");
+            return VendorReply.Unconfirmed($"[{conn.Name}] Change margin {symbol}");
         }
 
         return notification.IsOk
@@ -1360,13 +1513,14 @@ public sealed class OrdersCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Transfer {amount} {asset}: sent (timed out).");
+            return VendorReply.ToResult(
+                $"[{conn.Name}] Transfer {amount} {asset} from {fromMarket} to {toMarket}", "timed out");
         }
 
         return notification.IsOk
             ? CommandResult.Ok($"[{conn.Name}] Transferred {amount} {asset} from {fromMarket} to {toMarket} ✓",
                 new { Server = conn.Name, Asset = asset, Amount = amount, From = fromMarket.ToString(), To = toMarket.ToString(), Action = "TRANSFER" })
-            : CommandResult.Fail($"[{conn.Name}] Transfer FAILED — {notification.notificationCode}: {notification}");
+            : CommandResult.Fail($"[{conn.Name}] Transfer FAILED — {notification.notificationCode}: {notification}", "rejected");
     }
 
     #endregion
@@ -1542,7 +1696,7 @@ public sealed class OrdersCommand : ICommand
         }
 
         string result = conn.MoveBatchOrders(marketType, orders);
-        return CommandResult.Ok($"[{conn.Name}] Move batch ({orders.Count} orders): {result}");
+        return VendorReply.ToResult($"[{conn.Name}] Move batch ({orders.Count} orders)", result);
     }
 
     private CommandResult JoinOrder(string[] args, string? targetProfile)
@@ -1569,7 +1723,7 @@ public sealed class OrdersCommand : ICommand
         }
 
         string result = conn.JoinOrder(marketType, clientOrderId);
-        return CommandResult.Ok($"[{conn.Name}] Join order {clientOrderId}: {result}");
+        return VendorReply.ToResult($"[{conn.Name}] Join order {clientOrderId}", result);
     }
 
     private CommandResult SplitOrder(string[] args, string? targetProfile)
@@ -1601,7 +1755,7 @@ public sealed class OrdersCommand : ICommand
         }
 
         string result = conn.SplitOrder(marketType, clientOrderId, count, percentage);
-        return CommandResult.Ok($"[{conn.Name}] Split order {clientOrderId} into {count} parts: {result}");
+        return VendorReply.ToResult($"[{conn.Name}] Split order {clientOrderId} into {count} parts", result);
     }
 
     private CommandResult TransferAccountFunds(string[] args, string? targetProfile, bool confirmed)
@@ -1641,7 +1795,8 @@ public sealed class OrdersCommand : ICommand
         }
 
         string result = conn.TransferFunds(fromAccount, asset, amount, toAccount);
-        return CommandResult.Ok($"[{conn.Name}] Transfer {amount} {asset} from {fromAccount} to {toAccount}: {result}");
+        return VendorReply.ToResult(
+            $"[{conn.Name}] Transfer {amount} {asset} from {fromAccount} to {toAccount}", result);
     }
 
     private CommandResult ClosePositionByTPSL(string[] args, string? targetProfile, bool confirmed)
@@ -1686,7 +1841,15 @@ public sealed class OrdersCommand : ICommand
                 // "close-to-report single/list" name pair swapped; we use
                 // the order_type value semantically (MARKET = immediate
                 // close, LIMIT = post-only-style close at last price).
-                Enum.TryParse(args[++i], true, out orderType);
+                // An unrecognised value must NOT fall back to the default —
+                // a typo would flip a LIMIT close into an immediate MARKET
+                // close of the position.
+                if (!OrderArgParser.TryParseCloseByTpslOrderType(args[++i], out OrderType parsedOrderType,
+                        out string? otCode, out string? otError))
+                {
+                    return CommandResult.Fail(OrderArgParser.FormatError(otCode, otError), otCode);
+                }
+                orderType = parsedOrderType;
             }
         }
 
@@ -1696,8 +1859,15 @@ public sealed class OrdersCommand : ICommand
         // no close). The canonical path — the one mt_tpsl_panic uses and that is
         // confirmed working on 25810 — is the per-TPSL panic-sell
         // (SendPanicSellRequest echoing the full cached TPSLInfoData). Resolve the
-        // symbol's TPSL and route through it. Prime both caches first.
-        conn.ForceRefreshTPSL();
+        // symbol's TPSL and route through it. Prime the TPSL book first: a read
+        // that produced no list is not an empty book and cannot prove absence.
+        if (!TpslBookRead.TryRead(conn, 5_000))
+        {
+            return CommandResult.Fail(
+                $"[{conn.Name}] close-by-tpsl read_failed: no TPSL list arrived within the read window " +
+                "(5s); no request was sent. Re-run `tpsl list`.",
+                "read_failed");
+        }
         conn.ForceRefreshAccount();
 
         // Find the TPSL entry for this symbol (+ side on HEDGE accounts). The
@@ -1821,7 +1991,7 @@ public sealed class OrdersCommand : ICommand
 
         if (!confirmed)
         {
-            return CommandResult.Fail("reset-tpsl requires --confirm. This will reset TP/SL on the position.");
+            return CommandResult.Fail("reset-tpsl requires --confirm. This clears both take-profit and stop-loss on the position.");
         }
 
         if (args.Length < 1)
@@ -1864,16 +2034,95 @@ public sealed class OrdersCommand : ICommand
         TakeProfitSettings tpSettings = new TakeProfitSettings();
         StopLossSettings slSettings = new StopLossSettings();
 
+        // Read-back needs the TPSL book; without a list from this call the reply
+        // can only be an acknowledgement, and that has to be explicit.
+        bool readBackAvailable = TpslBookRead.TryRead(conn, 2_000);
+
         NotificationMessageData? result = conn.ResetTPSL(
             conn.Profile.Exchange, posData, tpSettings, slSettings);
         if (result == null)
         {
-            return CommandResult.Fail("No response from reset-tpsl.");
+            return CommandResult.Fail(
+                $"[{conn.Name}] Reset TPSL on {symbol}: no response from Core — outcome unknown.",
+                "unconfirmed");
+        }
+        if (!result.IsOk)
+        {
+            return CommandResult.Fail(
+                $"[{conn.Name}] Reset TPSL failed: {result.notificationCode} — {result.jsonData}",
+                "rejected");
         }
 
-        return result.IsOk
-            ? CommandResult.Ok($"[{conn.Name}] Reset TPSL: {result.notificationCode}")
-            : CommandResult.Fail($"[{conn.Name}] Reset TPSL failed: {result.notificationCode} — {result.jsonData}");
+        var remaining = new List<TPSLPositionSnapshot>();
+        bool anyReadBack = false;
+        if (readBackAvailable)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                bool readThisPass = TpslBookRead.TryRead(conn, 2_000);
+                anyReadBack |= readThisPass;
+                if (readThisPass)
+                {
+                    remaining = (conn.TPSLStore!.GetAll())
+                        .Where(p => string.Equals(p.Symbol, symbol, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                }
+                if (readThisPass &&
+                    (remaining.Count == 0 || remaining.All(p => !p.TakeProfitEnabled && !p.StopLossEnabled)))
+                {
+                    break;
+                }
+                if (sw.ElapsedMilliseconds >= 4_000)
+                {
+                    break;
+                }
+                System.Threading.Thread.Sleep(400);
+            }
+        }
+
+        if (readBackAvailable && !anyReadBack)
+        {
+            return CommandResult.Fail(
+                $"[{conn.Name}] Reset TPSL on {symbol}: acknowledged ({result.notificationCode}), but no TPSL " +
+                "list arrived during the read-back — the effect could not be confirmed. Re-check with `tpsl list`.",
+                "unconfirmed");
+        }
+
+        string positionId = $"symbol={symbol} side={posSide} market={marketType}";
+        string legs = remaining.Count == 0
+            ? "no TPSL entry remains for this symbol"
+            : string.Join("; ", remaining.Select(p =>
+                $"id {p.Id}: TP {(p.TakeProfitEnabled ? "ON" : "OFF")}, SL {(p.StopLossEnabled ? "ON" : "OFF")}"));
+
+        if (!readBackAvailable)
+        {
+            return CommandResult.Fail(
+                $"[{conn.Name}] Reset TPSL on {symbol}: the request was sent and acknowledged " +
+                $"({result.notificationCode}), but no TPSL list arrived for the read-back — outcome " +
+                "unconfirmed. Re-check with `tpsl list`.",
+                "unconfirmed");
+        }
+
+        bool cleared = remaining.Count == 0
+                       || remaining.All(p => !p.TakeProfitEnabled && !p.StopLossEnabled);
+        return CommandResult.Ok(
+            $"[{conn.Name}] Reset TPSL on {symbol}: {(cleared ? "both legs cleared" : "acknowledged — legs still enabled in read-back")}. " +
+            $"Position {positionId}. Remaining: {legs}.",
+            new
+            {
+                Server = conn.Name,
+                Ack = result.notificationCode.ToString(),
+                ReadBack = true,
+                Position = positionId,
+                ClearedBothLegs = cleared,
+                Remaining = remaining.Select(p => new
+                {
+                    p.Id,
+                    TakeProfitEnabled = p.TakeProfitEnabled,
+                    StopLossEnabled = p.StopLossEnabled,
+                }).ToList(),
+            });
     }
 
     /// <summary>
@@ -2046,8 +2295,8 @@ public sealed class OrdersCommand : ICommand
         NotificationMessageData? notification = conn.UpdateOrderTPSL(orderRequest);
         if (notification == null)
         {
-            return CommandResult.Ok(
-                $"[{conn.Name}] update-tpsl {symbol} {side} (TP={tpPercent}%, SL={slPercent}%): sent (response timed out).");
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] update-tpsl {symbol} {side} (TP={tpPercent}%, SL={slPercent}%)");
         }
 
         string summary =

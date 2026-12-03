@@ -62,10 +62,80 @@ public static class ToolRegistry
             Prop("profile", "string", "Target server profile"));
         yield return Tool("mt_core_license", "Get license info",
             Prop("profile", "string", "Target server profile"));
+        yield return Tool("mt_core_readiness",
+            "Per-domain data readiness for the current connection generation: phase (ready/empty/syncing/stale/unknown), " +
+            "last update and item count. 'Connected' is transport state; a fresh zero-row snapshot is empty, a request " +
+            "without data is syncing, and a domain with no request and no data is unknown.",
+            Prop("profile", "string", "Target server profile"));
         yield return Tool("mt_core_health", "Get server health assessment",
             Prop("profile", "string", "Target server profile"));
         yield return Tool("mt_core_dashboard", "Get multi-server dashboard",
             Prop("profile", "string", "Target server profile"));
+
+        // ── Optional diagnostics ──
+        yield return Tool("mt_diag_capabilities", "Get the configured diagnostic companion capabilities",
+            Prop("profile", "string", "Saved profile to inspect", required: true),
+            Prop("diag_port", "integer", "Optional diagnostic companion port override (1-65535)", minimum: 1, maximum: 65535),
+            Prop("timeout_ms", "integer", "Diagnostic timeout in milliseconds (1-15000)", minimum: 1, maximum: 15000));
+        yield return Tool("mt_diag_health", "Get a read-only diagnostic companion health observation",
+            Prop("profile", "string", "Saved profile to inspect", required: true),
+            Prop("diag_port", "integer", "Optional diagnostic companion port override (1-65535)", minimum: 1, maximum: 65535),
+            Prop("timeout_ms", "integer", "Diagnostic timeout in milliseconds (1-15000)", minimum: 1, maximum: 15000));
+        yield return Tool("mt_diag_logs", "Read a bounded set of diagnostic companion log entries",
+            Prop("profile", "string", "Saved profile to inspect", required: true),
+            Prop("diag_port", "integer", "Optional diagnostic companion port override (1-65535)", minimum: 1, maximum: 65535),
+            Prop("timeout_ms", "integer", "Diagnostic timeout in milliseconds (1-15000)", minimum: 1, maximum: 15000),
+            Prop("lines", "integer", "Number of recent log entries (1-500)", required: true, minimum: 1, maximum: 500),
+            Prop("grep", "string", "Optional log text filter (up to 512 UTF-8 bytes)"));
+        yield return Tool("mt_diag_guardian_status", "Get the diagnostic companion Guardian status",
+            Prop("profile", "string", "Saved profile to inspect", required: true),
+            Prop("diag_port", "integer", "Optional diagnostic companion port override (1-65535)", minimum: 1, maximum: 65535),
+            Prop("timeout_ms", "integer", "Diagnostic timeout in milliseconds (1-15000)", minimum: 1, maximum: 15000));
+        yield return Tool("mt_diag_guardian_events", "Read a bounded set of diagnostic companion Guardian events",
+            Prop("profile", "string", "Saved profile to inspect", required: true),
+            Prop("diag_port", "integer", "Optional diagnostic companion port override (1-65535)", minimum: 1, maximum: 65535),
+            Prop("timeout_ms", "integer", "Diagnostic timeout in milliseconds (1-15000)", minimum: 1, maximum: 15000),
+            Prop("lines", "integer", "Number of recent Guardian events (1-500)", required: true, minimum: 1, maximum: 500));
+        yield return Tool("mt_diag_fleet_collect", "Collect one bounded read-only diagnostic operation for an explicit saved-profile list",
+            Prop("profiles", "array", "Explicit saved profile names to inspect (1-128)", required: true),
+            Prop("operation", "string", "One native operation: capabilities, health, logs, guardian-status, or guardian-events", required: true),
+            Prop("diag_port", "integer", "Optional diagnostic companion port override (1-65535)", minimum: 1, maximum: 65535),
+            Prop("concurrency", "integer", "Concurrent native requests (1-16; default 8)", minimum: 1, maximum: 16),
+            Prop("deadline_ms", "integer", "Total fleet deadline in milliseconds (1-60000; default 15000)", minimum: 1, maximum: 60000),
+            Prop("retry_once", "boolean", "Retry one transient timeout or transport failure within the same total deadline"),
+            Prop("lines", "integer", "Required for logs or guardian-events (1-500)", minimum: 1, maximum: 500),
+            Prop("grep", "string", "Optional logs filter (up to 512 UTF-8 bytes)"));
+        foreach (string operation in new[] { "page", "close" })
+            yield return Tool("mt_diag_history_" + operation, operation == "page" ? "Read or replay one retained-history page; continue until has_more=false and inspect coverage gaps. No total history depth cap." : "Release a history cursor using its original query binding",
+                Prop("profile", "string", "Saved profile", required: true),
+                Prop("source", "string", "logs or guardian-events", required: true),
+                Prop("since", "string", "Inclusive ISO timestamp with explicit UTC offset", required: true),
+                Prop("until", "string", "Exclusive ISO timestamp with explicit UTC offset", required: true),
+                Prop("unknown_time", "string", "include (default) returns untimed records; report-only counts them as coverage gaps without returning unrelated text"),
+                Prop("query_id", "string", "Caller-generated 32-hex ID; preserve on retries and continuation", required: true),
+                Prop("page_lines", "integer", "Per-page maximum (1-500; default 200); preserve for the query", minimum: 1, maximum: 500),
+                Prop("cursor", "string", "Opaque continuation; required for close"),
+                Prop("sequence", "integer", "Start at zero; use next_sequence; same sequence replays the last page", minimum: 0),
+                Prop("diag_port", "integer", "Explicit companion port override", minimum: 1, maximum: 65535),
+                Prop("timeout_ms", "integer", "Per-page timeout", minimum: 1, maximum: 15000));
+        yield return Tool("mt_diag_history_fleet", "Read one bounded page per explicit profile. Persist each returned cursor and next_sequence; repeat until every retained window is exhausted. Page success does not mean complete historical coverage.",
+            Prop("requests", "array", "1-128 objects: profile, source, since, until, page_lines, query_id, cursor (null initially), sequence (0 initially), optional unknown_time=include|report-only", required: true),
+            Prop("diag_port", "integer", "Companion port override", minimum: 1, maximum: 65535),
+            Prop("concurrency", "integer", "Concurrent profiles; default 8", minimum: 1, maximum: 16),
+            Prop("deadline_ms", "integer", "Invocation deadline; default 15000", minimum: 1, maximum: 60000));
+        yield return Tool("mt_diag_investigation_start", "Start a finite diagnostic evidence session for one saved profile",
+            Prop("profile", "string", "Saved profile to investigate", required: true),
+            Prop("ttl_seconds", "integer", "Session lifetime in seconds (1-300)", required: true, minimum: 1, maximum: 300),
+            Prop("event_types", "array", "Allowlisted event types to correlate", required: true));
+        yield return Tool("mt_diag_investigation_collect", "Collect a bounded portable diagnostic evidence bundle",
+            Prop("profile", "string", "Saved profile to inspect", required: true),
+            Prop("diag_port", "integer", "Optional diagnostic companion port override (1-65535)", minimum: 1, maximum: 65535),
+            Prop("deadline_ms", "integer", "Collection deadline in milliseconds (1-60000)", minimum: 1, maximum: 60000),
+            Prop("hash", "boolean", "Include hashes computed after sanitation"));
+        yield return Tool("mt_diag_investigation_export", "Return the current sanitized evidence from one finite session",
+            Prop("session_id", "string", "Investigation session identifier", required: true));
+        yield return Tool("mt_diag_investigation_stop", "Stop one finite diagnostic evidence session",
+            Prop("session_id", "string", "Investigation session identifier", required: true));
 
         // ── Exchange ──
         yield return Tool("mt_exchange_summary", "Get exchange info summary",
@@ -75,21 +145,24 @@ public static class ToolRegistry
         yield return Tool("mt_exchange_search", "Search trade pairs",
             Prop("query", "string", "Search query", required: true),
             Prop("profile", "string", "Target server profile"));
-        yield return Tool("mt_exchange_pair_detail", "Get detailed info for a specific trade pair",
+        yield return Tool("mt_exchange_pair_detail",
+            "Get detailed info for a trade pair. market_type selects the market explicitly; " +
+            "without it, FUTURES is preferred when the symbol exists on several markets.",
             Prop("symbol", "string", "Symbol name (e.g. BTCUSDT)", required: true),
+            Prop("market_type", "string", "Market type (e.g. FUTURES, SPOT, DELIVERY, MARGIN)"),
             Prop("profile", "string", "Target server profile"));
 
         // ── Exchange Data ──
         yield return Tool("mt_exchange_ticker24",
-            "Get 24h ticker price statistics for a symbol. Returns price change, high/low, volume, trade count. market_type FUTURES or SPOT (default: exchange-dependent).",
+            "Get 24h ticker price statistics for a symbol. Returns price change, high/low, volume, trade count. market_type FUTURES or SPOT; when omitted, FUTURES is preferred for symbols on several markets.",
             Prop("symbol", "string", "Symbol (e.g. BTCUSDT)", required: true),
             Prop("market_type", "string", "FUTURES or SPOT"),
             Prop("profile", "string", "Target server profile"));
         yield return Tool("mt_exchange_klines",
             "Get candlestick/kline data for a symbol. Returns OHLCV data. " +
             "market (FUTURES|SPOT) lets you force the market type when a symbol exists on both; " +
-            "without it, the server falls back to its exchange-info pair cache and may pick the wrong one " +
-            "(e.g. BTCUSDT routes to SPOT on Binance unless overridden).",
+            "without it, the server uses its exchange-info pair cache and prefers FUTURES " +
+            "when the symbol exists on several markets.",
             Prop("symbol", "string", "Symbol (e.g. BTCUSDT)", required: true),
             Prop("interval", "string", "Candle interval: 1s,1m,3m,5m,15m,30m,1h,2h,4h,6h,12h,1d,3d,1w,1M (default: 1h)"),
             Prop("limit", "string", "Number of candles to return, 1-1000 (default: 100)"),
@@ -266,17 +339,24 @@ public static class ToolRegistry
                 "Algorithm group_type: SHOTS, SHOT_DETECT, AVERAGES, WATCHERS, SIGNALS, SAVER, DEPTHSHOTS, VECTOR. " +
                 "Required when source_algo_id is omitted (auto-discover path)."),
             Prop("preset_name", "string",
-                "Optional signature filter (e.g. 'SG' for Shots Group) — narrows auto-discovery " +
-                "when multiple algos of the same group_type exist on the target profile"),
+                "Signature code (letters/digits, e.g. 'VG' Vector Group, 'VA' Vector, 'AG'/'AV', 'SG'/'SA'). " +
+                "REQUIRED on the auto-discover path for group types with both a single and a group variant " +
+                "(VECTOR, AVERAGES, SHOTS, SHOT_DETECT, DEPTHSHOTS) — omitting it fails with signature_required; " +
+                "a code that does not belong to algo_type fails with signature_invalid. Display names are rejected."),
             Prop("source_algo_id", "string",
                 "Explicit clone source — overrides auto-discovery.  Use this when you want " +
                 "a specific algorithm's argsJson as the template (deterministic)."),
             Prop("new_name", "string",
-                "Name for the new algorithm.  Default: '<source_name>_copy_<unix_ts>'."),
+                "Display label for the new algorithm (stored in description and the info argument; the core " +
+                "type name is set from the signature).  Default: '<core_type_name>_copy_<unix_ts>'.  Letters, " +
+                "digits, spaces, '-', '_', '.' are kept, other characters stripped.  Rejected: a name starting " +
+                "with '-' or containing '--' (flag-shaped), any name with the reserved 'mt-algo-' prefix " +
+                "(the client treats it as a localization key / synthetic value and hides it), and a core " +
+                "type name such as 'Vector' or 'Averages Group' (the list already uses those names)."),
             Prop("overrides_json", "string",
                 "Optional JSON object of {paramKey: newValue} field overrides applied on top of the cloned template. " +
-                "Unknown keys are warned (unknown_override_fields) but accepted — a caller may know about a new MT " +
-                "field before the MCP layer does."),
+                "Unknown keys are listed by a dry-run; a commit with an unapplied/unknown override fails before SAVE. " +
+                "The 'info' key is reserved for the display label; use new_name."),
             Prop("force", "boolean", "Accept the duplicate_name warning and create a separate row anyway"),
             Prop("no_dry_run", "boolean", "When true, commit; when false/omitted, return a dry-run preview"),
             Prop("confirm", "boolean", "Must be true to commit (no_dry_run + confirm); dry-run runs without commit",
@@ -396,7 +476,10 @@ public static class ToolRegistry
             Prop("side", "string", "Order side: BUY or SELL", required: true),
             Prop("qty", "string", "Order quantity", required: true),
             Prop("price", "string", "Limit price (omit for market order)"),
-            Prop("type", "string", "Order type: MARKET or LIMIT (auto-detected from price)"),
+            Prop("type", "string", "Order type: MARKET or LIMIT (case-insensitive). Omit it to derive the " +
+                "type from the price (price set = LIMIT, no price = MARKET). Any other value — including a " +
+                "numeric enum value such as \"1\" — is rejected with invalid_order_type before any connection " +
+                "lookup or venue dispatch."),
             Prop("reduce_only", "boolean", "Reduce-only order"),
             Prop("position_side", "string", "Position side override: BOTH (one-way / SPOT), LONG, SHORT. " +
                 "If omitted, derived from account position mode + order side."),
@@ -879,8 +962,8 @@ public static class ToolRegistry
 
         // ── Fleet P4 Extensions ──
         yield return Tool("mt_fleet_autostops",
-            "Query auto-stop configuration across ALL connected servers. " +
-            "Shows which servers have balance/report filters configured.");
+            "Auto-stop filters per profile: configured vs running counts, filter kind and data freshness. " +
+            "Unread profiles report unknown, not zero. The same typed view backs the per-profile command.");
         yield return Tool("mt_fleet_blacklist",
             "Query blacklist configuration across ALL connected servers. " +
             "Shows market/quote/symbol filter counts per server.");
@@ -1039,6 +1122,13 @@ public static class ToolRegistry
             Prop("market", "string", "Market type: FUTURES, SPOT (default: FUTURES)"),
             Prop("profile", "string", "Target server profile"));
 
+        // ── Subscriptions ──
+        yield return Tool("mt_subscriptions_status",
+            "Show every subscription this connection holds: phase (requested / streaming / not subscribed), " +
+            "the id the SDK allocated, the last event time and the cached count. A requested feed with no " +
+            "data is a quiet feed, not an empty result.",
+            Prop("profile", "string", "Target server profile"));
+
         // ── Alerts ──
         yield return Tool("mt_alerts_list",
             "List active price alerts with conditions and status.",
@@ -1069,13 +1159,14 @@ public static class ToolRegistry
             "When alert_id is omitted (or 0), a new alert is created; non-zero alert_id updates that alert.",
             Prop("name",            "string",  "Display name (e.g. 'BTC drops to 70k')",                    required: true),
             Prop("symbol",          "string",  "Symbol (e.g. 'btcusdt')",                                    required: true),
-            Prop("market_type",     "string",  "Market type: FUTURES or SPOT",                              required: true),
-            Prop("condition_type",  "string",  "CROSSING | PERCENTAGE_CHANGE | VALUE_CHANGE",               required: true),
+            Prop("market_type",     "string",  "Market type: FUTURES or SPOT",                              required: true, choices: new[] { "FUTURES", "SPOT" }),
+            Prop("condition_type",  "string",  "CROSSING | PERCENTAGE_CHANGE | VALUE_CHANGE",               required: true,
+                 choices: new[] { "CROSSING", "PERCENTAGE_CHANGE", "VALUE_CHANGE" }),
             Prop("ref_price",       "number",  "Reference price for the condition",                          required: true),
-            Prop("direction",       "string",  "Direction: BOTH | UP | DOWN (default BOTH)"),
+            Prop("direction",       "string",  "Direction: BOTH | UP | DOWN (default BOTH)", false, choices: new[] { "BOTH", "UP", "DOWN" }),
             Prop("change_value",    "number",  "Change-value (only for PERCENTAGE_CHANGE / VALUE_CHANGE)"),
             Prop("alert_id",        "integer", "Existing alert id to update (omit/0 for create)"),
-            Prop("repeat_type",     "string",  "ONLY_ONCE | EVERY_TIME (default ONLY_ONCE)"),
+            Prop("repeat_type",     "string",  "ONLY_ONCE | EVERY_TIME (default ONLY_ONCE)", false, choices: new[] { "ONLY_ONCE", "EVERY_TIME" }),
             Prop("profile",         "string",  "Target server profile"));
         yield return Tool("mt_alerts_delete",
             "Delete alert(s) by id, or delete ALL alerts on the profile. Requires confirm=true.",
@@ -1379,6 +1470,12 @@ public static class ToolRegistry
             };
             if (p["items"] != null)
                 propDef["items"] = p["items"];
+            if (p["minimum"] != null)
+                propDef["minimum"] = p["minimum"];
+            if (p["maximum"] != null)
+                propDef["maximum"] = p["maximum"];
+            if (p["enum"] != null)
+                propDef["enum"] = p["enum"];
             props[propName] = propDef;
 
             if (p["_required"]?.Value<bool>() == true)
@@ -1400,7 +1497,8 @@ public static class ToolRegistry
         };
     }
 
-    private static JObject Prop(string name, string type, string description, bool required = false)
+    private static JObject Prop(string name, string type, string description, bool required = false,
+        int? minimum = null, int? maximum = null, string[]? choices = null)
     {
         var prop = new JObject
         {
@@ -1411,6 +1509,12 @@ public static class ToolRegistry
         };
         if (type == "array")
             prop["items"] = new JObject { ["type"] = "string" };
+        if (minimum is not null)
+            prop["minimum"] = minimum.Value;
+        if (maximum is not null)
+            prop["maximum"] = maximum.Value;
+        if (choices is { Length: > 0 })
+            prop["enum"] = new JArray(choices);
         return prop;
     }
     private static IEnumerable<JObject> GetInternalToolDefinitions()
@@ -1527,16 +1631,18 @@ public static class ToolRegistry
             /* no fields */ Prop("_", "string", "unused", required: false));
         yield return Tool("mt_config_import_algos",
             "Import algorithms from algorithms.config JSON (native MTCore format). Bypasses V2 text parsing.",
-            Prop("path", "string", "Path to algorithms.config JSON file"),
+            Prop("path", "string", "Path to algorithms.config JSON file", required: true),
             Prop("confirm", "boolean", "Must be true to apply"),
             Prop("emulated", "boolean", "Set isEmulated=true on all trading algos", false),
             Prop("profile", "string", "Target server profile"));
 
         // Core Service Extended
         yield return Tool("mt_core_restart",
-            "Restart the trading core server (requires --confirm)",
+            "Restart the trading core server (requires --confirm). Recovery is observed for --wait seconds " +
+            "(default 12, max 120); a timeout means 'recovery not observed yet', not 'the core crashed'.",
             Prop("profile", "string", "Target server profile"),
-            Prop("confirm", "boolean", "Safety confirmation", required: true));
+            Prop("confirm", "boolean", "Safety confirmation", required: true),
+            Prop("wait", "number", "Seconds to observe recovery (1-120, default 12)"));
         yield return Tool("mt_core_restart_update",
             "Restart the core with software update (requires --confirm)",
             Prop("profile", "string", "Target server profile"),
@@ -1573,7 +1679,10 @@ public static class ToolRegistry
             Prop("profile", "string", "Target server profile"),
             Prop("confirm", "boolean", "Safety confirmation", required: true));
         yield return Tool("mt_orders_reset_tpsl",
-            "Reset TP/SL settings on a position (requires --confirm)",
+            "Clear BOTH take-profit and stop-loss on a position (requires confirm=true). " +
+            "Returns the affected position and the observed remaining legs. When the TPSL book " +
+            "cannot be read back in this session the result is explicitly acknowledgement-only, " +
+            "not confirmed removal.",
             Prop("symbol", "string", "Trading pair symbol", required: true),
             Prop("market", "string", "Market type"),
             Prop("side", "string", "Position side: LONG, SHORT, BOTH"),
@@ -1615,8 +1724,11 @@ public static class ToolRegistry
             Prop("confirm", "boolean", "Safety confirmation", required: true));
         yield return Tool("mt_tpsl_split",
             "Split a TPSL (Take Profit / Stop Loss) position into two halves. " +
-            "Requires an active TPSL subscription and a valid tpsl_id (see mt_tpsl_list). " +
-            "Requires confirm=true.",
+            "WITHHELD on Core builds that are not on the proven-safe list: on the tested build " +
+            "this request deletes the TPSL entry without creating protected parts, so the " +
+            "position is left with no take-profit and no stop-loss. The call returns " +
+            "protection_unsafe and sends nothing. Requires an active TPSL subscription and a " +
+            "valid tpsl_id (see mt_tpsl_list). Requires confirm=true.",
             Prop("tpsl_id", "string", "TPSL ID to split", required: true),
             Prop("profile", "string", "Target server profile"),
             Prop("confirm", "boolean", "Safety confirmation", required: true));
@@ -1631,9 +1743,11 @@ public static class ToolRegistry
             Prop("profile", "string", "Target server profile"),
             Prop("confirm", "boolean", "Safety confirmation", required: true));
         yield return Tool("mt_tpsl_split_many",
-            "Split multiple TPSL positions, one wire call per ID. Per-ID results returned. " +
-            "Auto-primes the TPSL cache so per-ID lookups carry the full vendor payload " +
-            "(prevents silent split-rejection on cold connections). Requires confirm=true.",
+            "Split multiple TPSL positions, one wire call per ID, with one outcome per input " +
+            "(duplicate IDs are dispatched once). " +
+            "WITHHELD as a whole on Core builds that are not on the proven-safe list — nothing " +
+            "is sent and the call returns protection_unsafe, because on the tested build a split " +
+            "deletes protection without creating parts. Requires confirm=true.",
             Prop("tpsl_ids", "array", "Array of TPSL ID strings to split", required: true),
             Prop("profile", "string", "Target server profile"),
             Prop("confirm", "boolean", "Safety confirmation", required: true));
@@ -1672,7 +1786,7 @@ public static class ToolRegistry
         const string PlaceholderNote =
             "status: placeholder — not operational in the current deployment. Requires a watchdog-mode " +
             "MTCore instance and a client-side watchdog connection that is not yet implemented in this build. " +
-            "Calling this tool returns an 'unknown_tool' error. See docs/watchdog-integration.md " +
+            "Calling this tool returns isError=true with code 'not_implemented'. See docs/watchdog-integration.md " +
             "for the planned design.";
         yield return Tool("mt_watchdog_status",
             "[PLACEHOLDER — NOT AVAILABLE] Intended to query a watchdog's per-core status map " +

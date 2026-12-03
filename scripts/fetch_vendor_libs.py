@@ -52,6 +52,24 @@ def verified(path: Path, sha: str) -> bool:
     return path.is_file() and sha256_file(path) == sha
 
 
+def replace_atomic(source: Path, destination: Path, attempts: int = 10) -> None:
+    """``os.replace`` that tolerates Windows' transient ``ERROR_ACCESS_DENIED``.
+
+    On Windows a virus scanner, the search indexer, or a racing reader can hold
+    the destination open for a few milliseconds, so ``MoveFileEx`` fails with
+    ``PermissionError`` even when the per-RID lock has serialized the writers.
+    Retry with a short backoff; POSIX never raises this, so it is a no-op there.
+    """
+    for attempt in range(attempts):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
 def load_pin(root: Path, rid: str) -> tuple[dict, dict]:
     lock = json.loads((root / "lib/vendor.json").read_text(encoding="utf-8"))
     if not re.fullmatch(r"\d+", lock["version"]):
@@ -75,29 +93,38 @@ def load_pin(root: Path, rid: str) -> tuple[dict, dict]:
 def restore_lock(path: Path):
     """Serialize restores for one RID across parallel MSBuild processes."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as stream:
-        stream.seek(0, os.SEEK_END)
-        if stream.tell() == 0:
-            stream.write(b"\0")
-            stream.flush()
-        deadline = time.monotonic() + 180
-        while True:
-            try:
-                stream.seek(0)
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"timed out waiting for vendor restore lock: {path.name}")
-                time.sleep(0.1)
+    # Acquire the whole thing under one retry: on Windows the open/flush of a
+    # shared lock file can itself raise a transient ERROR_ACCESS_DENIED (a racing
+    # writer, or the file briefly in delete-pending state), not only the byte
+    # lock. Re-open from scratch each attempt and never leak a handle.
+    deadline = time.monotonic() + 180
+    stream = None
+    while True:
         try:
-            yield
-        finally:
+            stream = path.open("a+b")
+            stream.seek(0, os.SEEK_END)
+            if stream.tell() == 0:
+                stream.write(b"\0")
+                stream.flush()
+            stream.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if stream is not None:
+                stream.close()
+                stream = None
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out waiting for vendor restore lock: {path.name}")
+            time.sleep(0.1)
+    try:
+        yield
+    finally:
+        try:
             stream.seek(0)
             if os.name == "nt":
                 import msvcrt
@@ -105,6 +132,8 @@ def restore_lock(path: Path):
             else:
                 import fcntl
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        finally:
+            stream.close()
 
 
 def download_verify(url: str, sha: str, destination: Path) -> None:
@@ -120,7 +149,7 @@ def download_verify(url: str, sha: str, destination: Path) -> None:
                 shutil.copyfileobj(response, output)
         if not verified(temporary, sha):
             raise ValueError("archive SHA-256 mismatch; refusing the download")
-        os.replace(temporary, destination)
+        replace_atomic(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -196,7 +225,7 @@ def restore(root: Path, rid: str, force: bool = False, offline: bool = False) ->
             # Validate the whole pair before replacing either file. Publish only
             # after extraction/normalization succeeds, under the per-RID lock.
             for name in pin["files"]:
-                os.replace(staging / name, directory / name)
+                replace_atomic(staging / name, directory / name)
         print(f"[fetch_vendor_libs] restored {lock['core_build']} / {rid}")
         return directory
 

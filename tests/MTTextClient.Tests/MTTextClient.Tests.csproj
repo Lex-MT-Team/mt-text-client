@@ -21,10 +21,18 @@
     <PackageReference Include="Xunit.SkippableFact" Version="1.4.13" />
     <PackageReference Include="FluentAssertions" Version="6.12.0" />
     <PackageReference Include="coverlet.collector" Version="6.0.0" />
+    <!-- xunit 2.6.5 still pulls NETStandard.Library 1.6.1, whose pin to
+         System.Net.Http 4.3.0 and System.Text.RegularExpressions 4.3.0 is
+         flagged by NuGet audit. Lift both test-only transitive packages to
+         the patched versions; the net8 framework assemblies remain the ones
+         loaded at runtime. -->
+    <PackageReference Include="System.Net.Http" Version="4.3.4" />
+    <PackageReference Include="System.Text.RegularExpressions" Version="4.3.1" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\MTTextClient.csproj" />
+    <ProjectReference Include="..\..\Core\Diagnostics\Companion\MTDiag.Companion.csproj" Aliases="companion" />
     <ProjectReference Include="..\..\tools\RegistryReadmeGenerator\RegistryReadmeGenerator.csproj" />
     <ProjectReference Include="..\..\tools\DispatcherSnapshotGenerator\DispatcherSnapshotGenerator.csproj" />
   </ItemGroup>

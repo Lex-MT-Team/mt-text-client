@@ -203,6 +203,9 @@ public sealed class ImportCommand : ICommand
         //   3. Look up the new group by name in AlgoStore to find the server-assigned ID
         //   4. Remap all algo groupIDs from old → new before SAVE
         var groupIdMap = new Dictionary<long, long>(); // oldId → newId
+        int groupCreated = 0;
+        int groupTimedOut = 0;
+        int groupRejected = 0;
 
         if (groups.Count > 0)
         {
@@ -221,14 +224,17 @@ public sealed class ImportCommand : ICommand
 
                 if (groupNotification == null)
                 {
+                    groupTimedOut++;
                     results.Add($"  Group '{group.Name}' ({group.Id}): sent (timed out)");
                 }
                 else if (groupNotification.IsOk)
                 {
+                    groupCreated++;
                     results.Add($"  Group '{group.Name}' ({group.Id}): CREATED ✓");
                 }
                 else
                 {
+                    groupRejected++;
                     results.Add($"  Group '{group.Name}' ({group.Id}): FAILED — {groupNotification.msgString}");
                     continue; // Skip ID lookup for failed groups
                 }
@@ -268,6 +274,7 @@ public sealed class ImportCommand : ICommand
 
         HashSet<long> beforeAlgoIds = conn.AlgoStore.GetAll().Select(a => a.id).ToHashSet();
         int queuedCount = 0;
+        int sendFailed = 0;
         foreach (AlgorithmData algo in algorithms)
         {
             // Remap groupID if we have a mapping.
@@ -286,6 +293,7 @@ public sealed class ImportCommand : ICommand
             }
             else
             {
+                sendFailed++;
                 results.Add($"  {algo.name} ({algo.signature}): FAILED — queue send failed");
             }
         }
@@ -293,14 +301,55 @@ public sealed class ImportCommand : ICommand
         successCount = VerifyQueuedAlgorithmCreates(conn, beforeAlgoIds, queuedCount);
         results.Add($"  Verification: {successCount}/{queuedCount} queued algos observed on Core.");
 
+        if (groups.Count > 0)
+        {
+            results.Add(
+                $"  Groups: {groupCreated}/{groups.Count} created, {groupTimedOut} timed out, " +
+                $"{groupRejected} rejected.");
+        }
+
         if (errors.Count > 0)
         {
             results.Add($"\nParse warnings: {string.Join(", ", errors)}");
         }
 
+        var data = new
+        {
+            Server = conn.Name,
+            Total = algorithms.Count,
+            Created = successCount,
+            Queued = queuedCount,
+            SendFailed = sendFailed,
+            GroupsRequested = groups.Count,
+            GroupsCreated = groupCreated,
+            GroupsTimedOut = groupTimedOut,
+            GroupsRejected = groupRejected,
+        };
+
+        if (algorithms.Count > 0 && successCount == 0)
+        {
+            string code = queuedCount > 0 ? "unconfirmed" : "bulk_failed";
+            string reason = queuedCount > 0
+                ? $"{queuedCount} algo(s) were queued but none was observed on Core — outcome unknown."
+                : "no algo could be queued.";
+            return CommandResult.Fail(
+                $"[{conn.Name}] Import did not create an observed algorithm: {reason}\n" +
+                string.Join("\n", results),
+                code,
+                data);
+        }
+
+        bool partial = successCount < algorithms.Count || groupTimedOut > 0 || groupRejected > 0;
+        string status = partial ? "PARTIAL" : "complete";
+        string groupNote = groups.Count == 0
+            ? string.Empty
+            : $" Groups {groupCreated}/{groups.Count} created" +
+              (groupTimedOut > 0 ? $", {groupTimedOut} timed out" : string.Empty) +
+              (groupRejected > 0 ? $", {groupRejected} rejected" : string.Empty) + ".";
         return CommandResult.Ok(
-            $"[{conn.Name}] Import results: {successCount}/{algorithms.Count} created.\n{string.Join("\n", results)}",
-            new { Server = conn.Name, Total = algorithms.Count, Created = successCount });
+            $"[{conn.Name}] Import {status}: {successCount}/{algorithms.Count} created.{groupNote}\n" +
+            string.Join("\n", results),
+            data);
     }
 
     private static int VerifyQueuedAlgorithmCreates(CoreConnection conn, HashSet<long> beforeAlgoIds, int queuedCount)
@@ -505,7 +554,8 @@ public sealed class ImportCommand : ICommand
 
         if (notification == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] Algorithm {algoId}: {applied} params adjusted by {delta:+0.0;-0.0}, save sent (timed out).");
+            return VendorReply.Unconfirmed(
+                $"[{conn.Name}] Algorithm {algoId}: {applied} params adjusted by {delta:+0.0;-0.0}, save");
         }
 
         return notification.IsOk
@@ -521,8 +571,8 @@ public sealed class ImportCommand : ICommand
         {
             Path.Combine(AppContext.BaseDirectory, "algorithms.json"),
             Path.Combine(AppContext.BaseDirectory, "algoConfigs.json"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "algorithms.json"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "algoConfigs.json"),
+            Path.Combine(HomePaths.UserProfile, "Documents", "algorithms.json"),
+            Path.Combine(HomePaths.UserProfile, "Documents", "algoConfigs.json"),
             Path.Combine(Path.GetTempPath(), "algorithms.json"),
             Path.Combine(Path.GetTempPath(), "algoConfigs.json")
         };

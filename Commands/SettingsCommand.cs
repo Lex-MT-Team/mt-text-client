@@ -344,6 +344,17 @@ public sealed class SettingsCommand : ICommand
         }
 
         string profileName = subArgs.Length > 0 ? subArgs[0] : "";
+        if (!string.IsNullOrEmpty(profileName) && !conn.ProfileSettingsStore.HasData)
+        {
+            // O3: Core compares profile names ordinally and answers a case-only
+            // variant of the current profile with the "non-current profile"
+            // rejection. Fetch the canonical name once (read-only), then let
+            // the store normalise the request. A failed fetch leaves the
+            // caller's name untouched for Core to judge.
+            conn.RequestProfileSettings();
+        }
+        profileName = conn.ProfileSettingsStore.ResolveProfileName(profileName);
+
         string? result = conn.GetProfileSettings(profileName);
         if (string.IsNullOrEmpty(result))
         {

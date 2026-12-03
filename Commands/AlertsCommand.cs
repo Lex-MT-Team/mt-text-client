@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using MTShared.Network;
 using MTShared.Types;
@@ -78,14 +79,14 @@ public sealed class AlertsCommand : ICommand
         }
 
         IReadOnlyList<AlertInfoData> alerts = conn.AlertStore.GetAll();
+        SubscriptionState sub = AlertsState(conn);
         if (alerts.Count == 0)
         {
-            // Subscribed-vs-not is documented in the tool description; the
-            // empty-list response is just "(0 entries)" so the dashboard
-            // classifier reads this as SUCCESS_EMPTY (legitimate empty result)
-            // rather than EMPTY_CACHE (operation failure).
-            string suffix = conn.IsAlertsSubscribed ? "subscribed, none" : "not subscribed yet";
-            return CommandResult.Ok($"[{conn.Name}] Alerts (0 entries) — {suffix}.");
+            // An empty list and a quiet subscription are different facts:
+            // the request state is reported alongside the zero.
+            return CommandResult.Ok(
+                $"[{conn.Name}] Alerts (0 entries) — {sub.Phase}: {sub.Detail}.",
+                new { count = 0, subscription = sub });
         }
 
         StringBuilder sb = new StringBuilder();
@@ -101,8 +102,30 @@ public sealed class AlertsCommand : ICommand
         }
 
         sb.AppendLine();
-        sb.AppendLine($"Subscribed: {conn.IsAlertsSubscribed}");
-        return CommandResult.Ok(sb.ToString(), new { count = alerts.Count });
+        sb.AppendLine($"Subscription: {sub.Phase} — {sub.Detail}");
+
+        // Machine-readable rows beside the table: consumers should not have to
+        // parse markdown to find an alert id.
+        var rows = new List<object>();
+        foreach (AlertInfoData alert in alerts)
+        {
+            rows.Add(new
+            {
+                id = alert.id,
+                name = alert.name,
+                symbol = alert.symbol,
+                marketType = alert.marketType.ToString(),
+                isRunning = alert.isRunning,
+                condition = alert.condition.type.ToString(),
+                refPrice = alert.condition.type == MTShared.Types.AlertConditionType.PERCENTAGE_CHANGE
+                    ? alert.condition.percentageChange.refPrice
+                    : alert.condition.type == MTShared.Types.AlertConditionType.VALUE_CHANGE
+                        ? alert.condition.valueChange.refPrice
+                        : alert.condition.crossing.refPrice,
+            });
+        }
+
+        return CommandResult.Ok(sb.ToString(), new { count = alerts.Count, subscription = sub, alerts = rows });
     }
 
     private CommandResult HandleSubscribe(string? targetProfile)
@@ -118,14 +141,27 @@ public sealed class AlertsCommand : ICommand
             return CommandResult.Fail($"{conn.Name} is not connected.");
         }
 
-        if (conn.IsAlertsSubscribed)
+        // The id may be 0 on a wire revision that does not allocate one while the
+        // request is live, so "already requested" is decided by request state,
+        // not by the id alone.
+        SubscriptionState existing = AlertsState(conn);
+        if (existing.Phase != SubscriptionPhase.NotSubscribed)
         {
-            return CommandResult.Ok($"Already subscribed to alerts on {conn.Name}.");
+            return CommandResult.Ok(
+                $"Already subscribed to alerts on {conn.Name} — {existing.Phase}: {existing.Detail}.",
+                new { subscription = existing });
         }
 
         conn.SubscribeAlerts();
-        return CommandResult.Ok($"Subscribed to alerts on {conn.Name}.");
+        SubscriptionState sub = AlertsState(conn);
+        return CommandResult.Ok(
+            $"Alerts subscribe requested on {conn.Name} — {sub.Phase}: {sub.Detail}.",
+            new { subscription = sub });
     }
+
+    private static SubscriptionState AlertsState(CoreConnection conn)
+        => conn.GetSubscriptions().FirstOrDefault(s => s.Key == "alerts")
+           ?? new SubscriptionState("alerts", 0, SubscriptionPhase.NotSubscribed, null, null, null, "not subscribed");
 
     private CommandResult HandleUnsubscribe(string? targetProfile)
     {
@@ -135,9 +171,11 @@ public sealed class AlertsCommand : ICommand
             return error!;
         }
 
-        if (!conn.IsAlertsSubscribed)
+        SubscriptionState before = AlertsState(conn);
+        if (before.Phase == SubscriptionPhase.NotSubscribed)
         {
-            return CommandResult.Ok($"Not subscribed to alerts on {conn.Name}.");
+            return CommandResult.Ok($"Not subscribed to alerts on {conn.Name}.",
+                new { subscription = before });
         }
 
         conn.UnsubscribeAlerts();

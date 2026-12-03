@@ -38,6 +38,10 @@ public sealed class ConnectionManager : IDisposable
     private readonly ConcurrentDictionary<string, ConnectionHealthRecord> _healthRecords =
         new(StringComparer.OrdinalIgnoreCase);
 
+    // One data generation clock per profile (survives reconnects)
+    private readonly ConcurrentDictionary<string, GenerationClock> _generationClocks =
+        new(StringComparer.OrdinalIgnoreCase);
+
     // Cancellation for all pending reconnect tasks
     private readonly CancellationTokenSource _reconnectCts = new();
 
@@ -141,7 +145,11 @@ public sealed class ConnectionManager : IDisposable
         ConnectionHealthRecord health = _healthRecords.GetOrAdd(profile.Name,
             n => new ConnectionHealthRecord(n));
 
-        var conn = new CoreConnection(profile);
+        // One generation clock per profile: a reconnect builds a new connection
+        // but must not reset the data generation, or pre-restart data would look
+        // current again.
+        GenerationClock clock = _generationClocks.GetOrAdd(profile.Name, _ => new GenerationClock());
+        var conn = new CoreConnection(profile, clock);
 
         // Announce the initial pre-handshake state so subscribers that join
         // the observable later still see the connection.
@@ -367,6 +375,35 @@ public sealed class ConnectionManager : IDisposable
         {
             _reconnectSemaphore.Release();
         }
+    }
+
+    /// <summary>
+    /// Force a reconnect for any connected profile whose last traffic is older
+    /// than <paramref name="threshold"/>. A Core restart can leave the
+    /// socket looking connected; silence is the only signal left, so it is
+    /// acted on instead of waiting for a disconnect that may never arrive.
+    /// </summary>
+    public int CheckLiveness(TimeSpan threshold)
+    {
+        int forced = 0;
+        DateTime now = DateTime.UtcNow;
+        foreach (KeyValuePair<string, CoreConnection> kv in _connections)
+        {
+            CoreConnection conn = kv.Value;
+            if (!conn.IsConnected) continue;
+            if (!_healthRecords.TryGetValue(kv.Key, out ConnectionHealthRecord? health)) continue;
+            if (now - health.LastSeen <= threshold) continue;
+            if (now - health.LastForcedReconnectUtc < TimeSpan.FromSeconds(60)) continue;
+
+            health.LastForcedReconnectUtc = now;
+            OnConnectionError?.Invoke(conn,
+                $"[{conn.Name}] no traffic from the core for {(now - health.LastSeen).TotalSeconds:F0}s — forcing a reconnect");
+            conn.Disconnect();
+            ServerProfile profile = _persistentProfiles.TryGetValue(kv.Key, out ServerProfile? p) ? p : conn.Profile;
+            Connect(profile);
+            forced++;
+        }
+        return forced;
     }
 
     /// <summary>Get a specific connection by profile name.</summary>

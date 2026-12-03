@@ -255,4 +255,5 @@ behaviour check).
 `inputSchema.required`, and is listed in
 `ConfirmGateStaticTests.ConfirmRequiredTools` /
 `ConfirmGateUnitTests`'s destructive-tools table.  The gate fires
-before any dispatch even reaches the (currently-missing) handler.
+before any dispatch; behind it the placeholder answers
+`isError:true, code:"not_implemented"` until the real handler lands.
