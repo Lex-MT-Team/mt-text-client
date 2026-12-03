@@ -3737,8 +3737,7 @@ public sealed class McpServer
         DateTime deadline = DateTime.UtcNow.AddMilliseconds(2500);
         while (DateTime.UtcNow < deadline)
         {
-            bool anyStillThere = conn.AlertStore.GetAll().Any(a => ids.Contains(a.id));
-            if (!anyStillThere)
+            if (AlertReadBack.AllGone(ids, conn.AlertStore.GetAll().Select(a => a.id)))
             {
                 how = "read back from the alerts subscription: ids absent";
                 return true;
@@ -3746,6 +3745,49 @@ public sealed class McpServer
             System.Threading.Thread.Sleep(150);
         }
         how = "ids still present after 2.5s";
+        return false;
+    }
+
+    /// <summary>
+    /// The ids currently in the alerts book, subscribing first so an
+    /// apply_to_all mutation can capture its targets before the send.
+    /// </summary>
+    private static List<long> AlertBookIds(CoreConnection conn)
+    {
+        if (!conn.IsAlertsSubscribed)
+        {
+            conn.SubscribeAlerts();
+        }
+        return conn.AlertStore.GetAll().Select(a => a.id).ToList();
+    }
+
+    /// <summary>
+    /// set_running replies with an empty message too; confirm it by waiting for
+    /// every target to show the requested running state in the subscription book.
+    /// </summary>
+    private bool ReadBackAlertsRunning(CoreConnection conn, IReadOnlyCollection<long> ids, bool running, out string how)
+    {
+        how = "no read-back";
+        if (ids.Count == 0)
+        {
+            how = "nothing to read back";
+            return true;
+        }
+        if (!conn.IsAlertsSubscribed)
+        {
+            conn.SubscribeAlerts();
+        }
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(2500);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (AlertReadBack.AllInRunningState(ids, conn.AlertStore.GetAll().Select(a => (a.id, a.isRunning)), running))
+            {
+                how = $"read back from the alerts subscription: running={running.ToString().ToLowerInvariant()}";
+                return true;
+            }
+            System.Threading.Thread.Sleep(150);
+        }
+        how = $"running state not {running.ToString().ToLowerInvariant()} after 2.5s";
         return false;
     }
 
@@ -3761,11 +3803,15 @@ public sealed class McpServer
         if (!applyToAll && ids.Count == 0)
             return new JObject { ["error"] = "either alert_ids (csv) or apply_to_all=true is required" };
 
+        // apply_to_all: capture the book BEFORE the send so the read-back can prove
+        // those alerts are gone (the vendor reply is empty either way).
+        IReadOnlyCollection<long> deleteTargets = AlertReadBack.Targets(ids, applyToAll,
+            applyToAll ? AlertBookIds(conn) : Enumerable.Empty<long>());
         string serverMsg = conn.SendAlertsDelete(ids, applyToAll);
         VendorOutcome deleteOutcome = VendorReply.Classify(serverMsg, out string? deleteCode);
         bool deleteAccepted = deleteOutcome is VendorOutcome.Applied or VendorOutcome.NoChange or VendorOutcome.AlreadyAbsent;
         string deleteEvidence = "vendor reply";
-        if (!deleteAccepted && !applyToAll && ReadBackAlertsGone(conn, ids, out string deleteHow))
+        if (!deleteAccepted && ReadBackAlertsGone(conn, deleteTargets, out string deleteHow))
         {
             deleteAccepted = true;
             deleteCode = "applied";
@@ -3797,14 +3843,24 @@ public sealed class McpServer
         if (!applyToAll && ids.Count == 0)
             return new JObject { ["error"] = "either alert_ids (csv) or apply_to_all=true is required" };
 
+        IReadOnlyCollection<long> runTargets = AlertReadBack.Targets(ids, applyToAll,
+            applyToAll ? AlertBookIds(conn) : Enumerable.Empty<long>());
         string serverMsg = conn.SendAlertsSetRunning(ids, running, applyToAll);
         VendorOutcome runOutcome = VendorReply.Classify(serverMsg, out string? runCode);
         bool runAccepted = runOutcome is VendorOutcome.Applied or VendorOutcome.NoChange or VendorOutcome.AlreadyAbsent;
+        string runEvidence = "vendor reply";
+        if (!runAccepted && ReadBackAlertsRunning(conn, runTargets, running, out string runHow))
+        {
+            runAccepted = true;
+            runCode = "applied";
+            runEvidence = runHow;
+        }
         return new JObject
         {
             ["ok"] = runAccepted,
             ["success"] = runAccepted,
             ["outcome"] = runCode ?? runOutcome.ToString().ToLowerInvariant(),
+            ["evidence"] = runEvidence,
             ["error"] = runAccepted ? null : (runCode ?? "unconfirmed"),
             ["message"] = serverMsg,
             ["targeted_ids"] = new JArray(ids.ConvertAll(x => (JToken)x)),
