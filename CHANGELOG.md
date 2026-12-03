@@ -86,8 +86,8 @@ pass onto one tree, and re-pins the vendor assemblies to the public MTCore
   Signal sends and `ORDER_SIZE` argument edits against the new layout remain
   untested (see "Not covered").
 * Tool surface: 278 tools advertised (265 command surface + 13 read-only
-  diagnostics). Confirmation partitions 54 registry-gated / 18 command-level /
-  206 without a confirm property.
+  diagnostics). Confirmation partitions 54 registry-gated / 19 command-level /
+  205 without a confirm property.
 * Connect readiness: `connect` waits for the link and the first core status
   before returning; `--no-wait` opts out.
 * Reports: a request that receives no reply is a failed read, not an empty
