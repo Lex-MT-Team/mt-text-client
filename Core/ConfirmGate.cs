@@ -42,9 +42,19 @@ public static class ConfirmGate
     /// </summary>
     public static string? RejectIfMissing(string toolName, JObject arguments)
     {
+        // Consent is a JSON boolean for every tool, including tools that do not
+        // declare confirm as required. Reading a string with Value<bool>()
+        // throws a parse error (-32700) instead of a validation refusal.
+        JToken? confirmToken = arguments["confirm"];
+        if (confirmToken != null && confirmToken.Type != JTokenType.Null &&
+            confirmToken.Type != JTokenType.Boolean)
+        {
+            return "Argument 'confirm' must be a boolean.";
+        }
+
         if (!IsConfirmRequired(toolName)) return null;
 
-        bool confirmed = arguments["confirm"]?.Value<bool>() == true;
+        bool confirmed = confirmToken is { Type: JTokenType.Boolean } && confirmToken.Value<bool>();
         if (confirmed) return null;
 
         return $"{toolName} requires confirm=true. " +

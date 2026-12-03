@@ -102,7 +102,9 @@ When MTCore is SIGKILLed (vs. exits cleanly), the .NET runtime leaves a
 sentinel at `/tmp/.dotnet/shm/global/MTProfile-<sha1(profile)>` with the
 dead PID encoded in the first 16 bytes. The next start aborts with
 `Global profile mutex can not be created` until the sentinel is removed.
-Both `start_all_cores.sh` and `stop_all_cores.sh` clean these automatically.
+`stop_all_cores.sh` removes configured profiles' sentinels and preserves one
+when a foreign process owns that profile's port. `start_all_cores.sh` removes
+a bench profile's sentinel only when no live process advertises that profile.
 
 ## Portability
 

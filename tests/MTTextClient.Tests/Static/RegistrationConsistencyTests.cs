@@ -37,9 +37,13 @@ public sealed class RegistrationConsistencyTests
     private readonly McpFixture _mcp;
     public RegistrationConsistencyTests(McpFixture mcp) => _mcp = mcp;
 
-    [Fact]
+    [SkippableFact]
     public async Task EveryRegisteredTool_HasDispatcherEntry()
     {
+        // This calls every tool, mutating ones included. It runs only against the
+        // fixture's empty home directory, never with live profiles.
+        Skip.If(EnvFlags.TestingEnv, "Calls every tool; not run with MTC_TESTING_ENV.");
+
         // Enumerate the live tools/list — that's exactly what ToolRegistry.AllTools
         // emits. Then probe each tool's dispatch path with a short per-call
         // timeout. The only failure shape we care
@@ -87,6 +91,48 @@ public sealed class RegistrationConsistencyTests
             because: "every tool emitted by the registry must have a corresponding " +
                      "dispatcher entry. Orphans: " +
                      string.Join("; ", orphans.Select(o => $"{o.Tool} → '{o.Hint}'")));
+    }
+
+    [Theory]
+    [InlineData("mt_diag_logs")]
+    [InlineData("mt_diag_guardian_events")]
+    public async Task RegisteredDiagnosticTool_WithOutOfRangeLines_ReturnsSafeRangeGuidance(string toolName)
+    {
+        var response = await _mcp.CallTool(toolName, new { profile = "diagnostic-probe", lines = 501 });
+
+        response.IsRpcError.Should().BeTrue();
+        response.Envelope.GetProperty("message").GetString().Should().Be("Diagnostic lines must be between 1 and 500.");
+    }
+
+    [Fact]
+    public async Task RegisteredDiagnosticFleet_WithOutOfRangeLines_ReturnsSafeRangeGuidance()
+    {
+        var response = await _mcp.CallTool("mt_diag_fleet_collect", new { profiles = new[] { "diagnostic-probe" }, operation = "logs", lines = 501 });
+
+        response.IsRpcError.Should().BeTrue();
+        response.Envelope.GetProperty("message").GetString().Should().Be("Diagnostic lines must be between 1 and 500.");
+    }
+
+    [Fact]
+    public async Task RegisteredDiagnosticFleet_NonStringOperationWithInvalidLinesReturnsSafeInvalidArguments()
+    {
+        object[] operations =
+        {
+            new { packet = "synthetic-secret-value" },
+            new[] { "logs" },
+            42,
+            true
+        };
+
+        foreach (object operation in operations)
+        {
+            var response = await _mcp.CallTool("mt_diag_fleet_collect", new { profiles = new[] { "diagnostic-probe" }, operation, lines = 501 });
+
+            response.IsRpcError.Should().BeTrue();
+            response.Envelope.GetProperty("code").GetInt32().Should().Be(-32602);
+            response.Envelope.GetProperty("message").GetString().Should().Be("Invalid arguments for tool: mt_diag_fleet_collect.");
+            response.Text.Should().NotContain("synthetic-secret-value");
+        }
     }
 
     /// <summary>

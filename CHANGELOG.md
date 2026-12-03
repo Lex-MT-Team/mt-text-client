@@ -7,7 +7,232 @@ Versions follow [SemVer](https://semver.org).
 
 ---
 
-## Unreleased
+## 0.11.0 — release candidate (2026-12-01)
+
+### Algorithm type coverage and honest write outcomes
+
+The public type-coverage change (PR #64) is included in this candidate, merged
+with the release work rather than shipped as a separate patch.
+
+* Algorithm types: the catalog covers Vector (`VA`, `VG`), Averages (`AV`,
+  `AG`), Shot Detect (`BA`, `BG`) and Depth Shots (`DG`), with the legacy `DSG`
+  scanner alias. A group type that has both a single and a group signature
+  requires an explicit `signature`; a signature belonging to another type is
+  rejected with `signature_invalid` before any scan or write. The core-internal
+  type name is resolved from the signature, so a display label can no longer be
+  stored where the core expects its class name.
+* Display names: `name` is the core type name; the operator's label lives in
+  `description` and the existing `info` argument. `list`, duplicate detection
+  and `rename` read the same label, and `mt-algo-*` / flag-shaped labels are
+  reserved (case-insensitively). `algos create` keeps spaces and quotes in a
+  new name and rejects unknown or value-less flags.
+* MCP argument contract: unknown arguments to `mt_algos_create` are rejected
+  and accepted argument values are validated at the gateway. Bundled and core
+  template lookups fail closed: a template whose signature or core name does
+  not match is never used and never silently replaced.
+* Write outcomes: `algos create`, `save`, `save+start`, `rename`, `delete`,
+  `toggle-debug`, `start` and `stop` report `unconfirmed` when the core sends
+  no notification. A null notification can mean the reply timed out or a guard
+  (circuit breaker, rate limit, missing transport) refused the send; both are
+  reported as unconfirmed with a read-back instruction, never as success.
+* Vendor reply text: a reply counts as applied only when it matches a known
+  positive shape (`success`, `done`, `Split done: N ok, 0 failed`,
+  `success: no errors`, structured `{"success":true}`, …). Any other text,
+  including `Joined N orders` or `Moved 2 orders`, is `unconfirmed` so the
+  caller reads the state back; failure and no-work wording is still classified
+  as rejected/no-change.
+* Account margin: `account margin [asset]` and the `Margin` block on
+  `account summary` report total, used/occupied and available for an asset.
+  Used comes from the sum of open position margins when the core reports them;
+  a unified account whose balance row is labelled `SPOT` no longer forces its
+  locked amount to be presented as the futures split. When no position margin
+  is available the raw locked amount is returned with `split_available: false`
+  (issue #43).
+* Static test isolation: the MCP fixture now starts the client with an empty
+  temporary home directory unless `MTC_TESTING_ENV=1`, so a local
+  `dotnet test --filter "Category=Static|Category=Unit"` cannot reach profiles
+  in the developer's home. The all-tools dispatch sweep is skipped in the
+  testing environment (issue #62).
+* Algorithm operation rules for the fleet: emulated-row readback, runtime-only
+  group children and the Trade-Latency stop rule are documented in
+  `docs/algorithm-operations.md`; no code path claims to enumerate or stop
+  group children it does not own.
+
+### Public 0.7.26262 support
+
+This candidate merges the public PRs (#58 reports hardening, #60 market-isolated
+trade pairs, #61 optional diagnostics and resumable history), the public
+type-coverage change (#64), the connect readiness wait, and the 0.10.0 integrity
+pass onto one tree, and re-pins the vendor assemblies to the public MTCore
+0.7.26262 release on all five platforms.
+
+* Vendor pin: `lib/vendor.json` moves to version `726262` / core build
+  `0.7.26262`. The archive SHA-256 values are the vendor-published values, every
+  archive URL was checked against the published release, and the extracted pairs
+  are verified against their per-file entries on every build. No `version.txt` is
+  tracked in this tree. The client reports a build mismatch against any other
+  core build.
+* Wire layout: the 0.7.26262 assemblies append `openTradesLimitSettings` to
+  `OrderRequestData` and `orderLifetime` to `SignalData`. `VendorWireLayoutUnitTests`
+  round-trips both through the pinned serializer; the limit block is written on
+  every order request, not only when the limit is on. The client sends the default
+  struct (`isOn=false`, `scope=WITHIN_ALGORITHM`, `maxOpenTrades=0`), which is not
+  the vendor's `OFF` constant (`maxOpenTrades=1`); the assertion drives the client's
+  own builder so it tests the bytes actually sent. Live-core acceptance of the order
+  layout is proven against a running 0.7.26262 core: a LIMIT order was placed,
+  acknowledged `NEW`, and cancelled to `CANCELED`; a below-minimum order was rejected
+  and surfaced as `success:false`. The order was **emulated** — no venue dispatch, no
+  funds moved — so this proves the wire and the core parser, not venue acceptance.
+  Signal sends and `ORDER_SIZE` argument edits against the new layout remain
+  untested (see "Not covered").
+* Tool surface: 278 tools advertised (265 command surface + 13 read-only
+  diagnostics). Confirmation partitions 54 registry-gated / 18 command-level /
+  206 without a confirm property.
+* Connect readiness: `connect` waits for the link and the first core status
+  before returning; `--no-wait` opts out.
+* Reports: a request that receives no reply is a failed read, not an empty
+  success; row sets are filtered through one readability path; a detected
+  build mismatch is surfaced on the result.
+* Diagnostics: optional read-only companion tools with bounded history,
+  cursors and evidence export; no remediation ownership.
+* Diagnostics companion startup: the listener retries a bind failure in place
+  (3 attempts, 40 ms apart) and the launcher retries once on fresh ports, both
+  gated on the bind-failure marker. A non-bind startup failure is reported with
+  its exception type and message and is not retried. Behaviour change: the
+  companion now prints the exception type and message to stderr on a non-bind
+  startup failure where it previously printed one fixed sentence; that text goes
+  to the operator's own log on the host running the companion.
+* Merge resolutions worth naming: the registry-surface conflicts
+  (`Core/ToolRegistry.cs`, `Commands/ICommand.cs`, `Commands/CommandRegistry.cs`)
+  were resolved by hand — the registry keeps both the enum property support and
+  the confirm-gate surface, `CommandResult.Fail` keeps the stable error-code
+  parameter, and the command registry keeps the observer notification on the
+  exception path.
+* Public hygiene: CLI help and examples carry generic placeholders, never an
+  operator profile name; a static scan rejects profile-shaped identifiers in
+  the shipped tree. The live MCP smoke validates each tool's payload (not just
+  the JSON-RPC envelope) and has a `--self-test` negative control where an
+  empty result object must fail.
+
+### Not covered
+
+* Signal sends (`orderLifetime`) and `ORDER_SIZE` argument edits against the
+  0.7.26262 layout: no live core has received either from this client.
+* Venue dispatch for any order: the live probe order was emulated.
+* The earlier osx-arm64 diagnostics-gate failures occurred under concurrent
+  load, including default priority. The history test now retries one transient
+  per-exchange timeout with unchanged marker/cursor assertions; the 60-second
+  fleet deadline does not change the companion's 2-second per-read contract.
+  See `docs/mtdiag-companion.md`.
+
+## 0.10.0 — 2026-11-24
+
+### Integrity pass: outcome truth, safety guards, and readiness
+
+A consolidated pass over the order, protection, reporting, readiness and
+monitoring paths. On the paths covered here, where the client used to report a
+request as successful because a reply arrived, it now reports what the wire
+evidence actually proves; a request that cannot be confirmed is reported as
+`unconfirmed` or `read_failed` with the reason, not as success. Bulk paths
+aggregate their rows: all-timeout is `unconfirmed`, all-rejected is
+`bulk_failed`, and a mixed result is `PARTIAL` with applied/timed-out/rejected
+counts.
+
+* Order and snapshot arguments are validated before a connection lookup, with
+  stable error codes in the body, nested error and MCP envelope. Snapshot
+  restore previews report a dry-run total and reject malformed snapshots
+  without changing settings.
+* TPSL split is withheld unless the connected build has a recorded positive
+  case; no build currently qualifies, so the known destructive path is not
+  reachable. Split results are checked for correlated, fully protected parts.
+* A TPSL reset is confirmed by reading the value back. `tpsl panic` first
+  forces a fresh TPSL book, then requires a fresh account read with no matching
+  open position before it calls the position closed; a vanished bracket alone is
+  `unconfirmed`, and a panic over many rows fails when no row was observed
+  closed. `orders cancel-all` and `close-all` return `read_failed` rather than
+  an empty success when their work-list read does not arrive.
+* Vendor replies are classified by outcome rather than wrapped in success, and
+  an ambiguous reply is reported unconfirmed. A single write whose reply never
+  arrived (set leverage, panic sell, change margin, import save) is
+  `unconfirmed` and tells the caller to read back.
+* Reports resolve their date window through one millisecond resolver. Funding
+  rows are ledger entries: their amount is included in net P&L once and they
+  never enter the trade count, win/loss buckets, win rate or trade averages.
+  A reports request that receives no reply is `read_failed`, and a detected
+  core/client build mismatch is surfaced on the result.
+* Readiness separates transport connection from data state, with a per-profile
+  generation clock; a silent link reports stale with completeness unknown, and
+  a liveness watchdog reconnects instead of waiting on a dead socket.
+  Subscription request state is separate from the last sample. Fleet and
+  per-profile auto-stop views share one typed summary and report unknown
+  before a store is read.
+* Alerts advertise accepted values as enums, decide `ok` and `success` from the
+  same evidence with a request-id-bound read-back, and list machine-readable
+  rows.
+* Algorithm START reports symbol and market prerequisites; scanner groups are
+  exempt.
+* `docs/tool-contracts.md` records the per-tool confirmation matrix and the
+  verified behaviour contracts (278 tools, 54 registry-gated).
+
+### Keep trade pairs and prices separate by market
+
+Trade pairs with the same symbol on different markets now coexist in the
+exchange-info cache. Pair lists, search results, and market counts retain every
+market, and price updates change only the matching symbol and market, including
+updates sent as full pair records.
+
+`mt_exchange_pair_detail` accepts an optional `market_type` (CLI: `exchange detail
+<symbol> [market_type]`). Explicit ticker markets and market-specific funding,
+fleet, and whitelist lookups use the requested market without borrowing another
+market's cached pair. Calls that omit a market prefer FUTURES when available,
+then the first available market in numeric order, independent of arrival order.
+
+### Optional native diagnostics and retained history
+
+MTTextClient now provides optional read-only diagnostics through the existing
+CLI, REPL and MCP command paths. A separately installed C# companion reads
+configured Core logs and Guardian evidence on an explicit diagnostic port,
+reusing existing profile authentication and the pinned native transport.
+MTCore control and Guardian recovery ownership remain unchanged.
+
+Bounded snapshot, event and explicit fleet collection report source freshness,
+partial coverage, attempted profiles and failures. Opt-in investigations can
+correlate current evidence with actions and export sanitized bundles. They do
+not start automatic monitoring or remediation.
+
+Historical queries traverse configured retained plain and gzip files over an
+explicit time window, with bounded pages and no fixed total depth cap. Opaque
+query-bound cursors, stable record IDs and private checkpoint files support
+replay and interrupted collection. Unknown timestamps, source changes,
+unsupported archive integrity and omitted records remain explicit gaps.
+Warm queries can reuse bounded in-memory summaries of unchanged files and seek
+past out-of-window plain-file blocks; cold queries and overlapping gzip members
+still require sequential reads.
+
+Diagnostic CLI output preserves complete JSON and uses failure exit statuses;
+MCP and fleet results retain the same error and coverage semantics. Self-contained
+companion publishing and an opt-in service example are documented in
+`docs/mtdiag-companion.md`. Native OS prerequisites and target-platform acceptance
+remain required before installation.
+
+### Reports: silent replies and core/client build skew (public PR #58)
+
+Source-only port of the reports hardening from public PR #58. The integration
+branch pins the public 0.7.26262 release and commits the verified vendor
+assemblies.
+
+* A `ReportList` request that receives no reply is a failed read, not an empty
+  success.
+* Unreadable (null) report rows are dropped with a visible note instead of
+  crashing the sort and every downstream loop. Query, CSV export, stored sets
+  and MCP share the same row filter and report the dropped count.
+* A detected core/client build mismatch is surfaced with the reports result so
+  a wire-skewed decode is diagnosable.
+* The fleet report summary distinguishes a missing reply, an all-unreadable
+  reply and an authoritative empty reply instead of printing 0 trades and
+  $0.00, and it uses the same row filter.
+* Command exceptions keep their type and stack on stderr, and the returned
+  message names the exception type.
 
 ### MTCore 0.7.26737 vendor upgrade
 
@@ -458,9 +683,8 @@ fallback; when connected, the client always prefers the core's own defaults.
 * Repo-wide sanitisation sweep over committed artefacts (code comments,
   generated registry description strings, tests + their filenames, bench
   scripts, CI configs, CHANGELOG, docs): removed local filesystem paths,
-  role-term terminology, internal staging labels, internal feature-tracker
-  IDs, and cross-references to private planning documents. README's
-  autogenerated tool table was regenerated.
+  role-term terminology, internal staging labels, and internal identifiers.
+  README's autogenerated tool table was regenerated.
 * `bench/{start,stop,status}_all_cores.sh` are now data-driven — read
   license ids, profile names, ports, and exchange labels from
   `$BENCH_ROOT/bench.conf` or per-slot environment variables, instead of
@@ -481,8 +705,120 @@ fallback; when connected, the client always prefers the core's own defaults.
 
 ### Build
 
-* `dotnet build -c Release` — 0 errors.
-* `dotnet test --filter "Category=Static|Category=Unit"` — 2214 / 2214 pass.
+* `dotnet build MTTextClient.sln -c Release` — 0 errors.
+* `dotnet build MTTextClient.sln -c Release -p:VendorOffline=true` — 0 errors.
+* `dotnet test tests/MTTextClient.Tests -c Release --filter "Category=Static|Category=Unit"` — 2460 / 2460 pass.
+* Windows Server 2022 Standard Evaluation x64 (SDK 8.0.428, clean QEMU VM):
+  `restore` 0, `build -c Release` 0, Static + Unit 2460 / 2460 pass.
+* macOS 27.2.1 arm64 (Apple Silicon, SDK 10.0.201): Static + Unit
+  2460 / 2460 pass.
+* Linux arm64 container (`mcr.microsoft.com/dotnet/sdk:8.0` on Apple Silicon):
+  Static + Unit 2460 / 2460 pass.
+* Tool count: **265** published via `tools/list` (54 confirmation-gated).
+
+### Known limits
+
+* TPSL split is intentionally unavailable: no connected build has a recorded
+  positive case, so the guard withholds it.
+* Vendor-reply classification is text-based. A reply that cannot be classified
+  with certainty is reported `unconfirmed`; that is conservative, not proof
+  that the action failed.
+* Scripted-Core replies cover the outcome and read-back paths. Live Core
+  0.7.25589 was exercised read-only: connect, status, license, balances,
+  positions, 36 active orders (0 dropped rows), an empty TPSL book, two
+  liquidation reports and two stopped algorithms. Its trade-pair snapshot
+  arrived in three segments (3752, 4710, 4742 pairs); a safe
+  `orders close-all --confirm` on the flat account returned
+  `No open positions.` The live order/position-changing write paths were not
+  exercised in this release pass.
+* A single `tpsl panic` now forces a fresh TPSL book before binding the id, but
+  no live panic was performed. Its independent close read is covered by
+  scripted replies, not by a live position closure.
+* Every single write whose reply is the literal "response timed out" now
+  returns `unconfirmed`; `orders place` is the only site that may upgrade a
+  timeout to Ok, and only after its fresh order readback finds the new
+  `clientOrderId` in the active book. A timeout with a negative readback stays
+  `unconfirmed`.
+* Bulk `cancel-all`, `close-all` and import group creation no longer return Ok
+  when every row timed out or failed: all-timeout is `unconfirmed`,
+  all-rejected is `bulk_failed`, and a mixed result is `PARTIAL` with the
+  applied/timed-out/rejected counts. A bulk work-list read that does not arrive
+  is `read_failed`, never an empty success. Import row verification is
+  observational: it reports how many queued algorithms were seen, not that the
+  venue accepted every row.
+* TPSL disappearance is no longer independent proof that a position closed.
+  Panic requires a fresh account read with no matching open position; an open
+  match or a failed read is `UNCONFIRMED`. This classification is tested against
+  scripted replies, not against a live venue close.
+* The segmented TPSL/account snapshot has no explicit last-segment marker. A
+  settled read is only used for presence or change evidence; absence needs two
+  consecutive settled reads with an identical sorted id set. A complete
+  multi-segment snapshot is therefore not proven by the client, only made
+  fail-closed for the absence claims it makes.
+* The confirmation model has three tiers across 265 tools:
+  - 54 registry-gated: `confirm` is in `inputSchema.required`, so ConfirmGate
+    refuses the call before dispatch.
+  - 18 command-level: `confirm` is an optional schema property and the REPL
+    command checks it itself, so ConfirmGate never sees it
+    (`mt_algos_copy`, `mt_config_import_algos`, `mt_config_restore`,
+    `mt_fund_transfer`, `mt_import_v2`, `mt_import_add_numeric`,
+    `mt_orders_cancel`, `mt_orders_cancel_all`, `mt_orders_change_margin`,
+    `mt_orders_close`, `mt_orders_close_all`, `mt_orders_move`,
+    `mt_orders_panic_sell`, `mt_orders_place`, `mt_orders_set_leverage`,
+    `mt_orders_set_margin_type`, `mt_orders_set_position_mode`,
+    `mt_orders_transfer`).
+  - 193 without a confirm property: no confirmation flag exists on the wire.
+    This tier was not audited for mutation; the absence of a confirm property
+    is not evidence that a tool is read-only. Known writers in it include
+    `mt_algos_batch_start/stop`, `mt_triggers_save/delete/start/stop`,
+    `mt_triggers_start_all/stop_all`, `mt_orders_join/split/move_batch`,
+    `mt_vault_store_profile` and `mt_algos_tpsl_change`.
+  `mt_orders_split` and `mt_orders_join` have no order-level guard. See
+  `docs/tool-contracts.md`.
+* MCP required-argument validation now runs before every dispatch branch, so
+  internal tools answer the same `-32602 Missing required argument: …`
+  envelope as CLI tools. Visible contract change: `mt_config_restore` with no
+  `path` answers `-32602` instead of a body-level `invalid_snapshot`, and
+  `mt_config_import_algos` now declares `path` required, so its handler's
+  "path is required" body is replaced by the same `-32602` envelope.
+  `mt_config_snapshot` declares no required arguments and keeps its
+  body-level error.
+* `settings profile-get` resolves the requested profile name against the
+  canonical name Core reported before sending, so a case-only variant no
+  longer meets Core's "non-current profile" rejection. With an empty store the
+  command issues one extra read-only settings request (10 s default timeout)
+  and ignores its result; if that fetch fails, the caller's name is sent
+  unchanged.
+* The 54 registry-gated tools include one placeholder:
+  `mt_watchdog_token_update` gates a handler that answers
+  `not_implemented`, and `mt_watchdog_status` is advertised with no confirm
+  property and answers `not_implemented` too.
+* Limits recorded, not fixed, by this pass: the 18 command-level confirm
+  checks have classification tests but no end-to-end wire proof that an
+  absent/false confirm sends nothing; builder-null arguments still surface as
+  `-32602 Unknown tool` (`mt_algos_batch_start` without `all_servers`,
+  `mt_fleet_batch_connect` with an empty profiles list); event-branch bodies
+  still wrap with `isError:false`; and `mt_algos_tpsl_change` has no confirm
+  property and defaults every omitted field to off, so `{}` sends TP/SL off.
+* Margin type, position mode and account transfer classify Core's text reply.
+  A real success whose reply cannot be classified is reported `unconfirmed`,
+  not `success`.
+* Fleet export and fleet store return Ok when at least one profile produced
+  readable rows, even if other profiles timed out or were all-unreadable; the
+  result and summary carry the per-profile empty, unreadable and timed-out
+  sets. They fail only when no profile produced readable rows and at least
+  one timed out or was all-unreadable; an authoritative all-empty fleet is a
+  successful no-op.
+* `BouncyCastle.Cryptography` 2.7.0 replaces 2.0.0, clearing advisory NU1902.
+  The 2.x line keeps the assembly identity at 2.0.0.0; the pin test reads
+  `AssemblyInformationalVersion` / `ProductVersion` instead.
+* Windows: the win-x64 build and the Static + Unit gate ran on a clean
+  Windows Server 2022 Standard Evaluation x64 VM (SDK 8.0.428): 2460 / 2460
+  pass. Windows runtime behavior outside that suite is not verified by this
+  run. macOS arm64 was exercised on an Apple Silicon host, and Linux arm64 in
+  a container on the same host; the Linux/macOS suites are not a substitute
+  for Windows runtime behavior. Any platform result outside those runs is
+  unverified.
 
 ---
 

@@ -1202,32 +1202,32 @@ private CommandResult HandleBatchConfig(string[] args)
                 continue;
             }
 
-            // Read autostop settings from profile settings store
-            IReadOnlyList<KeyValuePair<string, string>> settings = c.ProfileSettingsStore.GetAll();
-            string balanceFilters = "";
-            string reportFilters = "";
-            foreach (KeyValuePair<string, string> kvp in settings)
+            // Same typed view the per-profile command uses. The legacy
+            // settings blob (AutoStopAlgorithm.Balance.Filters) is gone from the
+            // vendor wire; reading it here made the fleet say "none configured"
+            // while the profile command listed live auto-stops.
+            // Fleet connect does not open the AUTO_STOP subscription, so an
+            // unread store is common on first call — read it once here instead of
+            // rendering "unknown" for a profile that has filters.
+            if (c.AutoStopStore == null || !c.AutoStopStore.HasData)
             {
-                if (kvp.Key == "AutoStopAlgorithm.Balance.Filters") { balanceFilters = kvp.Value; }
-                if (kvp.Key == "AutoStopAlgorithm.Report.Filters") { reportFilters = kvp.Value; }
+                c.ForceRefreshAutoStops(3_000);
             }
 
-            bool hasBalance = !string.IsNullOrEmpty(balanceFilters);
-            bool hasReport = !string.IsNullOrEmpty(reportFilters);
-            string status = hasBalance || hasReport ? "configured" : "none";
+            AutoStopProfileSummary summary = AutoStopSummaries.From(c.Name, c.AutoStopStore);
 
-            table.AddRow(c.Name,
-                $"Bal:{(hasBalance ? "Y" : "N")} Rep:{(hasReport ? "Y" : "N")}",
-                status);
+            string status = !summary.Known
+                ? "unknown"
+                : summary.ConfiguredTotal == 0
+                    ? "none"
+                    : $"{summary.RunningTotal}/{summary.ConfiguredTotal} running";
 
-            data.Add(new
-            {
-                Server = c.Name,
-                HasBalanceFilters = hasBalance,
-                BalanceFilters = balanceFilters ?? "",
-                HasReportFilters = hasReport,
-                ReportFilters = reportFilters ?? "",
-            });
+            string counts = summary.Known
+                ? $"Bal:{summary.RunningBalance}/{summary.ConfiguredBalance} Rep:{summary.RunningReports}/{summary.ConfiguredReports}"
+                : "—";
+
+            table.AddRow(c.Name, counts, status);
+            data.Add(summary);
         }
 
         return CommandResult.Ok(
@@ -1392,14 +1392,34 @@ private CommandResult HandleBatchConfig(string[] args)
             }
 
             ReportListData? reportList = fetched[i];
-            if (reportList?.reports == null || reportList.reports.Count == 0)
+            if (reportList == null)
             {
-                table.AddRow(c.Name, "0", "$0.00", "$0.00", "—", "$0");
-                data.Add(new { Server = c.Name, Trades = 0, PnL = 0.0, Fees = 0.0, WinRate = 0.0, Volume = 0.0 });
+                table.AddRow(c.Name, "no reply", "—", "—", "—", "—");
+                data.Add(new { Server = c.Name, Trades = (int?)null, PnL = (double?)null,
+                               Fees = (double?)null, WinRate = (double?)null,
+                               Volume = (double?)null, Note = "no reply" });
                 continue;
             }
 
-            List<ReportData> reports = reportList.reports;
+            ReportRowsOutcome outcome = ReportRows.Classify(
+                reportList.reports, out List<ReportData> reports, out int droppedRows);
+            if (outcome == ReportRowsOutcome.Empty)
+            {
+                table.AddRow(c.Name, "0", "$0.00", "$0.00", "—", "$0");
+                data.Add(new { Server = c.Name, Trades = 0, PnL = 0.0, Fees = 0.0,
+                               WinRate = 0.0, Volume = 0.0, Note = "empty" });
+                continue;
+            }
+
+            if (outcome == ReportRowsOutcome.AllUnreadable)
+            {
+                table.AddRow(c.Name, "unreadable", "—", "—", "—", "—");
+                data.Add(new { Server = c.Name, Trades = (int?)null, PnL = (double?)null,
+                               Fees = (double?)null, WinRate = (double?)null,
+                               Volume = (double?)null, DroppedRows = droppedRows,
+                               Note = "all rows unreadable" });
+                continue;
+            }
             double pnl = 0;
             double fees = 0;
             double volume = 0;
@@ -1430,6 +1450,7 @@ private CommandResult HandleBatchConfig(string[] args)
                 Fees = Math.Round(fees, 2),
                 WinRate = Math.Round(winRate, 1),
                 Volume = Math.Round(volume, 2),
+                DroppedRows = droppedRows,
             });
 
             totalTrades += reports.Count;
@@ -1534,7 +1555,7 @@ private CommandResult HandleBatchConfig(string[] args)
 
             if (!conn.IsConnected) { row.SkipReason = "disconnected"; rows.Add(row); continue; }
 
-            TradePairSnapshot? pair = conn.ExchangeInfoStore.GetTradePair(symbol);
+            TradePairSnapshot? pair = conn.ExchangeInfoStore.GetTradePair(symbol, market);
             if (pair == null)
             { row.SkipReason = "symbol_not_in_pair_cache"; rows.Add(row); continue; }
             if (pair.MarketType != market)

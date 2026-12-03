@@ -94,12 +94,13 @@ public sealed class CoreStatusCommand : ICommand
             "status" or "stat" => HandleStatus(conn),
             "license" or "lic" => HandleLicense(conn),
             "health" or "hp" => HandleHealth(conn),
-            "restart" => HandleRestart(conn, confirmFlag),
-            "restart-update" => HandleRestartUpdate(conn, confirmFlag),
-            "clear-orders" => HandleClearOrders(conn, confirmFlag),
+            "readiness" or "ready" => HandleReadiness(conn),
+            "restart" => HandleRestart(conn, argsList, confirmFlag),
+            "restart-update" => HandleRestartUpdate(conn, argsList, confirmFlag),
+            "clear-orders" => HandleClearOrders(conn, argsList, confirmFlag),
             "clear-archive" => HandleClearArchive(conn, confirmFlag),
             "advanced-restart" => HandleAdvancedRestart(conn, argsList, confirmFlag),
-            _ => CommandResult.Fail($"Unknown subcommand: '{subcommand}'. Use: status, license, health, restart, restart-update, clear-orders, clear-archive, advanced-restart")
+            _ => CommandResult.Fail($"Unknown subcommand: '{subcommand}'. Use: status, license, health, readiness, restart, restart-update, clear-orders, clear-archive, advanced-restart")
         };
     }
 
@@ -108,10 +109,20 @@ public sealed class CoreStatusCommand : ICommand
     private CommandResult HandleStatus(CoreConnection conn)
     {
         CoreStatusSnapshot? status = conn.CoreStatusStore.GetStatus();
+        TimeSpan silence = Silence(conn);
+        IReadOnlyList<DomainReadiness> readiness = conn.GetReadiness(silence);
+        int readyDomains = readiness.Count(r => r.Phase is DomainPhase.Ready or DomainPhase.Empty);
+        int syncingDomains = readiness.Count(r => r.Phase == DomainPhase.Syncing);
+        string readinessLine =
+            $"Data readiness: {readyDomains}/{readiness.Count} domains ready, {syncingDomains} syncing " +
+            $"(generation {conn.Readiness.Generation}, {conn.Readiness.GenerationReason}); 'core readiness' for detail.";
 
         if (status == null)
         {
-            return CommandResult.Ok($"[{conn.Name}] No core status data received yet.");
+            // Transport connected is not data received: say which state this is.
+            return CommandResult.Ok(
+                $"[{conn.Name}] No core status data received yet in this generation. {readinessLine}",
+                new { State = "awaiting_data", Server = conn.Name, Connected = conn.IsConnected, readiness, generation = conn.Readiness.Generation });
         }
 
         var data = new
@@ -129,10 +140,12 @@ public sealed class CoreStatusCommand : ICommand
             PeerLatency = $"{status.AvgPeerLatencyMs} ms",
             ApiLoading = status.ApiLoadingSummary,
             UdsStatus = status.UdsStatusSummary,
-            LastUpdate = status.Timestamp.ToString("HH:mm:ss UTC")
+            LastUpdate = status.Timestamp.ToString("HH:mm:ss UTC"),
+            Readiness = readinessLine,
+            ReadinessDomains = readiness
         };
 
-        return CommandResult.Ok($"[{conn.Name}] Core Status", data);
+        return CommandResult.Ok($"[{conn.Name}] Core Status — {readinessLine}", data);
     }
 
     // ── License ──────────────────────────────────────────────
@@ -445,51 +458,49 @@ public sealed class CoreStatusCommand : ICommand
         : ts.TotalHours >= 1 ? $"{(int)ts.TotalHours}h {ts.Minutes}m"
         : $"{ts.Minutes}m {ts.Seconds}s";
 
-    private CommandResult HandleRestart(CoreConnection conn, bool confirmed)
+    private CommandResult HandleRestart(CoreConnection conn, List<string> argsList, bool confirmed)
     {
         if (!confirmed)
         {
             return CommandResult.Fail("Core restart requires --confirm flag. This will restart the trading core.");
         }
-        return ExecuteRestartWithProbe(conn, "restart", () => conn.SendCoreRestart());
+        return ExecuteRestartWithProbe(conn, "restart", argsList, () => conn.SendCoreRestart());
     }
 
-    private CommandResult HandleRestartUpdate(CoreConnection conn, bool confirmed)
+    private CommandResult HandleRestartUpdate(CoreConnection conn, List<string> argsList, bool confirmed)
     {
         if (!confirmed)
         {
             return CommandResult.Fail("Core restart-update requires --confirm flag. This will restart with update.");
         }
-        return ExecuteRestartWithProbe(conn, "restart-update", () => conn.SendCoreRestartWithUpdate());
+        return ExecuteRestartWithProbe(conn, "restart-update", argsList, () => conn.SendCoreRestartWithUpdate());
     }
 
-    private CommandResult HandleClearOrders(CoreConnection conn, bool confirmed)
+    private CommandResult HandleClearOrders(CoreConnection conn, List<string> argsList, bool confirmed)
     {
         if (!confirmed)
         {
             return CommandResult.Fail("Core clear-orders requires --confirm flag. This will clear orders cache and restart.");
         }
-        return ExecuteRestartWithProbe(conn, "clear-orders", () => conn.SendCoreClearOrdersCache());
+        return ExecuteRestartWithProbe(conn, "clear-orders", argsList, () => conn.SendCoreClearOrdersCache());
     }
 
     /// <summary>
-    /// Send a restart-class command and synchronously verify the Core comes
-    /// back within a reasonable window. Hooks <see cref="CoreConnection.OnCoreRestarted"/>
-    /// (fired when MTCore reconnects with a new connectionId / serverStartTime) and falls back
-    /// to LastSeen-based liveness if the event signal is missed.
+    /// Send a restart-class command and observe recovery for a bounded window.
     ///
-    /// Outcomes:
-    ///   ✅ Core came back              → CommandResult.Ok
-    ///   ⚠ Core was reachable but no restart event observed → CommandResult.Ok with warning text
-    ///   ❌ Core never came back within timeout → CommandResult.Fail (on macOS Rosetta the
-    ///        spawned core can crash; agents now see success:false instead of a misleading
-    ///        "command sent" success).
+    /// <para>What this can and cannot say: within the window it can report that
+    /// a new connection generation appeared (recovery observed), that the socket
+    /// stayed reachable without a restart event, or that no recovery was
+    /// observed by the deadline. It cannot diagnose <em>why</em> — a timeout is
+    /// "not observed yet", never "the Core crashed". The default window is 12s
+    /// (p95 cold start); <c>--wait N</c> extends it up to 120s for a host known
+    /// to cold-start slower.</para>
     /// </summary>
-    private CommandResult ExecuteRestartWithProbe(CoreConnection conn, string label, Action sendCommand)
+    private CommandResult ExecuteRestartWithProbe(
+        CoreConnection conn, string label, List<string> argsList, Action sendCommand)
     {
-        // Probe window: long enough for a real restart on a slow box but not so long it blocks
-        // the MCP caller indefinitely. 12s matches the empirical p95 cold-start of MTCore.
-        TimeSpan timeout = TimeSpan.FromSeconds(12);
+        TimeSpan timeout = TimeSpan.FromSeconds(ReadWaitSeconds(argsList));
+        int generationBefore = conn.Readiness.Generation;
 
         TaskCompletionSource<bool> restartedTcs =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -501,37 +512,137 @@ public sealed class CoreStatusCommand : ICommand
         {
             sendCommand();
 
-            // Wait for the OnCoreRestarted event (preferred signal).
-            bool gotEvent = restartedTcs.Task.Wait(timeout);
+            // Recovery can arrive two ways: the same socket sees a new
+            // connectionId (OnCoreRestarted), or the peer goes silent long
+            // enough for the liveness watchdog to reconnect — which builds a new
+            // connection under the same profile and advances the shared
+            // generation. Both count; neither is assumed.
+            DateTime deadline = preSendUtc + timeout;
+            bool gotEvent = false;
+            string recoveredHow = "";
+            while (DateTime.UtcNow < deadline)
+            {
+                if (restartedTcs.Task.IsCompleted)
+                {
+                    gotEvent = true;
+                    recoveredHow = "restart event on the live socket";
+                    break;
+                }
+
+                CoreConnection? current = _manager.Get(conn.Name);
+                if (current != null && !ReferenceEquals(current, conn) && current.IsConnected &&
+                    current.Readiness.Generation > generationBefore)
+                {
+                    gotEvent = true;
+                    recoveredHow = "reconnect after silence";
+                    break;
+                }
+
+                if (conn.IsConnected && conn.Readiness.Generation > generationBefore)
+                {
+                    gotEvent = true;
+                    recoveredHow = "restart event on the live socket";
+                    break;
+                }
+
+                Thread.Sleep(250);
+            }
+            TimeSpan elapsed = DateTime.UtcNow - preSendUtc;
+
+            CoreConnection active = _manager.Get(conn.Name) ?? conn;
+            IReadOnlyList<DomainReadiness> readiness = active.GetReadiness(Silence(active));
+            int ready = readiness.Count(r => r.Phase == DomainPhase.Ready || r.Phase == DomainPhase.Empty);
+            int syncing = readiness.Count(r => r.Phase == DomainPhase.Syncing);
+            string dataState = $"generation {active.Readiness.Generation} ({active.Readiness.GenerationReason}), " +
+                               $"{ready}/{readiness.Count} domains ready, {syncing} syncing";
+
             if (gotEvent)
             {
                 return CommandResult.Ok(
-                    $"[{conn.Name}] Core {label} command sent and Core reconnected (new connectionId observed).");
+                    $"[{conn.Name}] Core {label}: recovery observed after {elapsed.TotalSeconds:F1}s " +
+                    $"via {recoveredHow} (target {timeout.TotalSeconds:F0}s). {dataState}. " +
+                    "Any domain still syncing is listed by 'core readiness'.");
             }
 
-            // Event missed — fall back to LastSeen-based liveness check via the health record.
             ConnectionHealthRecord? health = _manager.GetHealthRecord(conn.Name);
+            string lastSeen = health is null ? "n/a" : $"{health.LastSeen:HH:mm:ss}Z ({FormatAge(DateTime.UtcNow - health.LastSeen)} ago)";
+
             if (health is not null && conn.IsConnected &&
                 (DateTime.UtcNow - health.LastSeen) < TimeSpan.FromSeconds(15) &&
                 health.LastSeen > preSendUtc)
             {
                 return CommandResult.Ok(
-                    $"[{conn.Name}] Core {label} command sent. Core appears reachable " +
-                    $"(LastSeen={health.LastSeen:HH:mm:ss}Z) but no restart event observed within {timeout.TotalSeconds:F0}s — " +
-                    $"verify with 'core status'.");
+                    $"[{conn.Name}] Core {label}: socket still reachable after {elapsed.TotalSeconds:F1}s " +
+                    $"(LastSeen={lastSeen}) but no restart event observed within the {timeout.TotalSeconds:F0}s window. " +
+                    $"That is not proof of a completed restart. {dataState}. " +
+                    "Run 'core status' or 'core readiness' to see when fresh data arrives.");
             }
 
-            // Hard failure: the Mac Rosetta crash symptom (etc.).
             return CommandResult.Fail(
-                $"[{conn.Name}] Core {label} command sent but Core did NOT come back within {timeout.TotalSeconds:F0}s. " +
-                $"IsConnected={conn.IsConnected}, LastSeen={(health?.LastSeen.ToString("HH:mm:ss") ?? "n/a")}Z. " +
-                $"Likely the Core process crashed on restart (Mac Rosetta x64 crash class). " +
-                $"Inspect ~/.config/moontrader/logs/ for stack traces and try re-launching the Core manually.");
+                $"[{conn.Name}] Core {label}: recovery not observed within {timeout.TotalSeconds:F0}s " +
+                $"(elapsed {elapsed.TotalSeconds:F1}s, IsConnected={active.IsConnected}, LastSeen={lastSeen}, " +
+                $"generation {generationBefore} -> {active.Readiness.Generation}). {dataState}. " +
+                "The restart may still be in progress; a longer wait is available with '--wait <seconds>' " +
+                "(max 120). If the Core stays away, inspect its log directory for a start failure — on macOS " +
+                "under Rosetta an x64 start failure is one known cause, not the only one.",
+                "restart_unconfirmed");
         }
         finally
         {
             conn.OnCoreRestarted -= handler;
         }
+    }
+
+    private static int ReadWaitSeconds(List<string> argsList)
+    {
+        for (int i = 0; i < argsList.Count - 1; i++)
+        {
+            if (argsList[i] == "--wait" && int.TryParse(argsList[i + 1], out int seconds))
+            {
+                return Math.Clamp(seconds, 1, 120);
+            }
+        }
+        return 12;
+    }
+
+    private TimeSpan Silence(CoreConnection conn)
+        => _manager.GetHealthRecord(conn.Name) is ConnectionHealthRecord h ? DateTime.UtcNow - h.LastSeen : TimeSpan.Zero;
+
+    private static string FormatAge(TimeSpan age)
+        => age.TotalSeconds < 90 ? $"{age.TotalSeconds:F0}s" : $"{age.TotalMinutes:F1}m";
+
+    /// <summary>
+    /// Per-domain readiness: transport connection and data state are separate
+    /// facts.
+    /// </summary>
+    private CommandResult HandleReadiness(CoreConnection conn)
+    {
+        TimeSpan silence = Silence(conn);
+        IReadOnlyList<DomainReadiness> rows = conn.GetReadiness(silence);
+        bool allKnown = rows.All(r => r.Phase is DomainPhase.Ready or DomainPhase.Empty);
+
+        var lines = new List<string>
+        {
+            $"[{conn.Name}] Data readiness — generation {conn.Readiness.Generation} " +
+            $"({conn.Readiness.GenerationReason} at {conn.Readiness.GenerationStartedUtc:HH:mm:ss}Z)",
+            allKnown
+                ? "Every domain has data from this generation."
+                : "Transport is connected; data state is per domain (syncing/unknown is not empty).",
+            "",
+        };
+
+        foreach (DomainReadiness row in rows)
+        {
+            string when = row.LastUpdateUtc is null ? "never" : $"{row.LastUpdateUtc.Value:HH:mm:ss}Z";
+            string items = row.Items is null ? "" : $" items={row.Items}";
+            lines.Add($"  {row.Domain,-10} {row.Phase,-8} last={when}{items}");
+            if (row.Phase is not (DomainPhase.Ready or DomainPhase.Empty))
+            {
+                lines.Add($"             {row.Detail}");
+            }
+        }
+
+        return CommandResult.Ok(string.Join(Environment.NewLine, lines), new { readiness = rows, generation = conn.Readiness.Generation });
     }
 
     private CommandResult HandleClearArchive(CoreConnection conn, bool confirmed)
@@ -571,7 +682,7 @@ public sealed class CoreStatusCommand : ICommand
             + (clearOrders ? " + CLEAR_ORDERS_CACHE" : string.Empty)
             + (clearArchive ? " + CLEAR_DATA_ARCHIVE" : string.Empty);
 
-        return ExecuteRestartWithProbe(conn, $"advanced-restart [{descriptor}]",
+        return ExecuteRestartWithProbe(conn, $"advanced-restart [{descriptor}]", argsList,
             () => conn.SendCoreAdvancedRestart(includeUpdate, clearOrders, clearArchive));
     }
 

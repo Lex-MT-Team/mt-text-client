@@ -16,14 +16,14 @@ namespace MTTextClient.Core;
 public sealed class ReportStore
 {
     private static readonly string STORE_DIR = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        HomePaths.UserProfile,
         "mt-reports", "store");
 
     private readonly ConcurrentDictionary<string, StoredReportSet> _sets =
         new ConcurrentDictionary<string, StoredReportSet>(StringComparer.OrdinalIgnoreCase);
 
     public void Save(string name, string serverName, List<ReportData> reports,
-        long fromUnix, long toUnix, string filterDescription)
+        long fromUnix, long toUnix, string filterDescription, string? provenance = null)
     {
         StoredReportSet set = new StoredReportSet
         {
@@ -33,6 +33,7 @@ public sealed class ReportStore
             FromUnix = fromUnix,
             ToUnix = toUnix,
             FilterDescription = filterDescription,
+            Provenance = provenance ?? "",
             TradeCount = reports.Count,
             Reports = reports,
         };
@@ -42,7 +43,7 @@ public sealed class ReportStore
     }
 
     public void SaveMerged(string name, Dictionary<string, List<ReportData>> reportsByServer,
-        long fromUnix, long toUnix, string filterDescription)
+        long fromUnix, long toUnix, string filterDescription, string? provenance = null)
     {
         List<ReportData> allReports = new List<ReportData>();
         List<string> serverNames = new List<string>();
@@ -63,6 +64,7 @@ public sealed class ReportStore
             FromUnix = fromUnix,
             ToUnix = toUnix,
             FilterDescription = filterDescription,
+            Provenance = provenance ?? "",
             TradeCount = allReports.Count,
             Reports = allReports,
         };
@@ -98,29 +100,20 @@ public sealed class ReportStore
 
     private static void ComputeStats(StoredReportSet set)
     {
-        double totalPnl = 0;
-        double totalFees = 0;
-        double totalVolume = 0;
-        int wins = 0;
-        int losses = 0;
+        // Funding rows are ledger entries: in net P&L once, out of the trade
+        // count, the win/loss buckets, the win rate and the trade averages. Same
+        // rule as the live summary.
+        ReportSummary summary = ReportSummaryCalculator.FromReports(set.Reports);
 
-        foreach (ReportData r in set.Reports)
-        {
-            totalPnl += r.totalUSDT;
-            totalFees += r.commissionUSDT;
-            totalVolume += r.executedQtyUSDT;
-            if (r.totalUSDT > 0) { wins++; }
-            else if (r.totalUSDT < 0) { losses++; }
-        }
-
-        set.TotalPnlUSDT = Math.Round(totalPnl, 2);
-        set.TotalFeesUSDT = Math.Round(totalFees, 2);
-        set.TotalVolumeUSDT = Math.Round(totalVolume, 2);
-        set.Wins = wins;
-        set.Losses = losses;
-        set.WinRate = set.TradeCount > 0
-            ? Math.Round((double)wins / set.TradeCount * 100, 1)
-            : 0;
+        set.TradeCount = summary.TradeRows;
+        set.FundingRows = summary.FundingRows;
+        set.TotalPnlUSDT = Math.Round(summary.NetPnlUsdt, 2);
+        set.FundingUSDT = Math.Round(summary.FundingUsdt, 2);
+        set.TotalFeesUSDT = Math.Round(summary.FeesUsdt, 2);
+        set.TotalVolumeUSDT = Math.Round(summary.VolumeUsdt, 2);
+        set.Wins = summary.Wins;
+        set.Losses = summary.Losses;
+        set.WinRate = Math.Round(summary.WinRate, 1);
     }
 }
 
@@ -132,6 +125,12 @@ public sealed class StoredReportSet
     public long FromUnix { get; set; }
     public long ToUnix { get; set; }
     public string FilterDescription { get; set; } = "";
+    /// <summary>
+    /// Decode evidence recorded when the set was captured: dropped unreadable
+    /// rows and any core/client build-skew warning. Empty when the reply was
+    /// clean.
+    /// </summary>
+    public string Provenance { get; set; } = "";
     public int TradeCount { get; set; }
     public double TotalPnlUSDT { get; set; }
     public double TotalFeesUSDT { get; set; }
@@ -139,5 +138,9 @@ public sealed class StoredReportSet
     public int Wins { get; set; }
     public int Losses { get; set; }
     public double WinRate { get; set; }
+    /// <summary>Ledger rows that are funding entries, not trades.</summary>
+    public int FundingRows { get; set; }
+    /// <summary>Sum of the funding ledger rows, already included in TotalPnlUSDT.</summary>
+    public double FundingUSDT { get; set; }
     public List<ReportData> Reports { get; set; } = new List<ReportData>();
 }

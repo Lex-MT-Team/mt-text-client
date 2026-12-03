@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using MTShared.Types;
 using MTTextClient.Core;
@@ -17,6 +18,7 @@ namespace MTTextClient.Commands;
 ///   account positions [-all]         — show open positions (or all with -all)
 ///   account executions [count]       — show recent trade fills
 ///   account info                     — show account info (can-trade, position mode, etc.)
+///   account margin [asset]           — normalised total/used/available margin
 ///   account summary                  — compact overview across all data
 ///
 /// Supports @profile prefix for multi-server targeting:
@@ -28,8 +30,8 @@ public sealed class AccountCommand : ICommand
     private readonly ConnectionManager _manager;
 
     public string Name => "account";
-    public string Description => "Account data: balance, orders, positions, executions, info";
-    public string Usage => "account [<@profile>] <balance|orders|positions|executions|info|summary> [options]";
+    public string Description => "Account data: balance, margin, orders, positions, executions, info";
+    public string Usage => "account [<@profile>] <balance|margin|orders|positions|executions|info|summary> [options]";
 
     public AccountCommand(ConnectionManager manager)
     {
@@ -93,9 +95,10 @@ public sealed class AccountCommand : ICommand
             "orders" or "order" => HandleOrders(conn, subArgs),
             "positions" or "pos" or "position" => HandlePositions(conn, subArgs),
             "executions" or "exec" or "fills" => HandleExecutions(conn, subArgs),
+            "margin" => HandleMargin(conn, subArgs),
             "info" => HandleInfo(conn),
             "summary" or "sum" => HandleSummary(conn),
-            _ => CommandResult.Fail($"Unknown subcommand: '{subcommand}'. Use: balance, orders, positions, executions, info, summary")
+            _ => CommandResult.Fail($"Unknown subcommand: '{subcommand}'. Use: balance, margin, orders, positions, executions, info, summary")
         };
     }
 
@@ -404,6 +407,68 @@ public sealed class AccountCommand : ICommand
         return CommandResult.Ok($"[{conn.Name}] Account Info", data);
     }
 
+    // ── Margin ───────────────────────────────────────────────
+
+    private CommandResult HandleMargin(CoreConnection conn, string[] args)
+    {
+        string asset = args.Length > 0 && !args[0].StartsWith("-", StringComparison.Ordinal)
+            ? args[0].ToUpperInvariant()
+            : "USDT";
+
+        conn.ForceRefreshAccount();
+        MarginSnapshot? margin = conn.AccountStore.GetMarginSummary(asset);
+        if (margin == null)
+        {
+            return CommandResult.Ok($"[{conn.Name}] No {asset} balance or margin data received yet.");
+        }
+
+        var data = new
+        {
+            Server = conn.Name,
+            Asset = margin.Asset,
+            Market = margin.Market.ToString(),
+            Total = FormatNumber(margin.Total),
+            Available = FormatNumber(margin.Available),
+            Used = FormatNumber(margin.Used),
+            Occupied = FormatNumber(margin.Used),
+            LockedRaw = FormatNumber(margin.LockedRaw),
+            UsedSource = margin.UsedSource,
+            SplitAvailable = margin.SplitAvailable,
+            OpenPositions = margin.OpenPositionCount,
+            BalanceMarkets = margin.BalanceMarkets.Select(m => m.ToString()).ToArray(),
+            Freshness = margin.Timestamp.ToString("HH:mm:ss"),
+        };
+
+        string caveat = margin.SplitAvailable
+            ? string.Empty
+            : " (the core reported no position margin; used is its locked amount, not a confirmed split)";
+        return CommandResult.Ok(
+            $"[{conn.Name}] {margin.Asset} margin — total {FormatNumber(margin.Total)}, " +
+            $"used {FormatNumber(margin.Used)} ({margin.UsedSource}), " +
+            $"available {FormatNumber(margin.Available)}{caveat}",
+            data);
+    }
+
+    private static object? BuildMarginSummary(AccountStore acct)
+    {
+        MarginSnapshot? margin = acct.GetMarginSummary();
+        if (margin == null)
+        {
+            return null;
+        }
+        return new
+        {
+            Asset = margin.Asset,
+            Market = margin.Market.ToString(),
+            Total = FormatNumber(margin.Total),
+            Used = FormatNumber(margin.Used),
+            Available = FormatNumber(margin.Available),
+            Source = margin.UsedSource,
+            SplitAvailable = margin.SplitAvailable,
+            OpenPositions = margin.OpenPositionCount,
+        };
+    }
+
     // ── Summary ──────────────────────────────────────────────
 
     private CommandResult HandleSummary(CoreConnection conn)
@@ -469,7 +534,8 @@ public sealed class AccountCommand : ICommand
                 : "none",
             LastPositionUpdate = acct.LastPositionUpdate != default
                 ? acct.LastPositionUpdate.ToString("HH:mm:ss")
-                : "none"
+                : "none",
+            Margin = BuildMarginSummary(acct)
         };
 
         return CommandResult.Ok($"[{conn.Name}] Account Summary", data);

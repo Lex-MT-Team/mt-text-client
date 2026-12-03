@@ -45,3 +45,12 @@ TestResults/
 # Local code-intelligence index — machine-specific SQLite graph,
 # may be referenced cross-project via the codegraph projectPath argument.
 .codegraph/
+
+# Checked local diagnostic candidate handoff artifacts.
+.mtdiag-artifacts/
+
+# python bytecode from local probe runs
+__pycache__/
+
+# Local gate evidence (TRX logs, not source).
+artifacts/

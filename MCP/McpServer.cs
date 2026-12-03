@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using MTTextClient.Commands;
 using MTTextClient.Core;
+using MTTextClient.Core.Diagnostics;
 using MTTextClient.Output;
 using MTShared;
 using MTShared.Network;
@@ -43,6 +44,7 @@ public sealed class McpServer
     private readonly ConnectionManager _manager;
     private readonly OutputManager _output;
     private readonly CommandRegistry _registry;
+    private readonly DiagnosticInvestigationManager _investigations;
     private TextWriter _stdoutWriter = Console.Out;
 
     // ── Parallel dispatch (A) ────────────────────────────────────────────────
@@ -105,13 +107,17 @@ public sealed class McpServer
     /// <summary>MCP protocol version.</summary>
     private const string PROTOCOL_VERSION = "2024-11-05";
     private const string SERVER_NAME = "mt-text-client";
-    private const string SERVER_VERSION = "0.8.0";
+    private const string SERVER_VERSION = "0.11.0";
 
     public McpServer()
     {
         _manager = new ConnectionManager();
         _output = new OutputManager { Mode = OutputMode.Json }; // MCP always returns JSON
         _registry = new CommandRegistry();
+        _investigations = new DiagnosticInvestigationManager();
+        _investigations.UseConnectionEvents(_manager);
+        _registry.DispatchObserver = _investigations.RecordDispatch;
+        _registry.ActiveProfileResolver = () => _manager.ActiveConnection?.Name;
 
         InitializeCommands();
         WireEvents();
@@ -145,6 +151,9 @@ public sealed class McpServer
         // Trade Reports
         _registry.Register(new ReportsCommand(_manager, new ReportStore()));
 
+        // Optional read-only companion diagnostics; this never uses the MTCore connection manager.
+        _registry.Register(new DiagnosticCommand(investigations: _investigations, supportsPersistentSessions: true));
+
         // Fleet-wide operations
         _registry.Register(new FleetCommand(_manager));
         _registry.Register(new TagCommand(_manager));
@@ -169,6 +178,7 @@ public sealed class McpServer
         _registry.Register(new NotificationsCommand(_manager));
         _registry.Register(new MarketDataCommand(_manager));
         _registry.Register(new AlertsCommand(_manager));
+        _registry.Register(new SubscriptionsCommand(_manager));
         _registry.Register(new ProfilingCommand(_manager));
         _registry.Register(new TriggersCommand(_manager));
         _registry.Register(new LiveMarketsCommand(_manager));
@@ -280,6 +290,8 @@ public sealed class McpServer
             });
         }
 
+        _investigations.Dispose();
+        (_registry.Find("diag") as IDisposable)?.Dispose();
         _manager.Dispose();
         LogStderr("MCP Server shutting down.");
     }
@@ -290,7 +302,7 @@ public sealed class McpServer
     {
         try
         {
-            JObject request = JObject.Parse(line);
+            JObject request = ParseRequestLine(line);
             return HandleRequestGated(request);
         }
         catch (Exception ex)
@@ -303,6 +315,16 @@ public sealed class McpServer
             LogStderr($"Error processing request: {ex.Message}");
             return MakeErrorResponse(recoveredId, -32700, $"Parse error: {ex.Message}");
         }
+    }
+
+    // JSON strings are protocol strings. Automatic DateTime coercion loses
+    // explicit offsets and prevents canonical history argument validation.
+    private static JObject ParseRequestLine(string line)
+    {
+        using var reader = new JsonTextReader(new StringReader(line)) { DateParseHandling = DateParseHandling.None };
+        JObject request = JObject.Load(reader);
+        if (reader.Read()) throw new JsonReaderException("Unexpected trailing JSON.");
+        return request;
     }
 
     // Bump the thread-pool floor so a burst of concurrent (synchronously
@@ -440,6 +462,8 @@ public sealed class McpServer
         try { _sseServer?.Stop(); } catch { /* best effort */ }
         try { listener.Close(); } catch { /* best effort */ }
         try { if (File.Exists(socketPath)) File.Delete(socketPath); } catch { /* best effort */ }
+        _investigations.Dispose();
+        (_registry.Find("diag") as IDisposable)?.Dispose();
         _manager.Dispose();
         LogStderr("MCP daemon stopped.");
     }
@@ -457,6 +481,13 @@ public sealed class McpServer
 
     private static void TrySetSocketMode0660(string socketPath)
     {
+        // Unix-domain socket permissions are a Unix concept. Windows supports
+        // AF_UNIX but not chmod; SetUnixFileMode throws there, so the daemon
+        // must skip the mode adjustment rather than fail to start.
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            return;
+        }
         try
         {
             File.SetUnixFileMode(socketPath,
@@ -631,14 +662,6 @@ public sealed class McpServer
         _rateLimits.RecordCall(toolName);
         var _latencySw = System.Diagnostics.Stopwatch.StartNew();
 
-        // Event streaming tools — handled directly (no REPL dispatch)
-        JObject? evtResponse = HandleEventTool(toolName, arguments);
-        if (evtResponse != null)
-        {
-            var evtContent = new JArray { new JObject { ["type"] = "text", ["text"] = evtResponse.ToString(Newtonsoft.Json.Formatting.None) } };
-            return MakeResult(id, new JObject { ["content"] = evtContent, ["isError"] = false });
-        }
-
         // Registry-driven ConfirmGate. Confirm-required tools (start_all /
         // stop_all / fleet_disconnect and every other destructive tool)
         // declare confirm in inputSchema.required, so the gate catches them
@@ -647,11 +670,11 @@ public sealed class McpServer
         // errors) so every confirm-required tool returns a uniform JSON-RPC
         // error envelope to callers.
         //
-        // ConfirmGate runs BEFORE HandleInternalTool so destructive internal
-        // tools (mt_core_shutdown, mt_vault_delete_profile, …) surface the
-        // same -32602 envelope as REPL-dispatched tools, instead of an
-        // inner-body { "error": ... } envelope that would violate the
-        // uniform-shape contract.
+        // O1: the gate runs before EVERY dispatch branch — event streaming
+        // and internal multi-step handlers included — so a destructive tool
+        // cannot reach a handler ahead of the audit fixture even if it is
+        // later routed through HandleEventTool. Today both event tools are
+        // read-only, so this ordering changes no live answer.
         string? confirmReject = ConfirmGate.RejectIfMissing(toolName, arguments);
         if (confirmReject != null)
         {
@@ -660,13 +683,40 @@ public sealed class McpServer
             return MakeErrorResponse(id, -32602, confirmReject);
         }
 
+        // Required-argument validation runs after the ConfirmGate (a
+        // confirm-required tool without confirm keeps the gate's uniform
+        // "requires confirm=true" refusal) and before EVERY dispatch branch.
+        // Until this move it ran only ahead of the REPL mapping, so the event
+        // and internal handlers answered a malformed call with their own
+        // {"error":"<field> is required"} body and isError=false while every
+        // CLI tool answered -32602. Internal tools (vault, alerts, reports,
+        // profiling, group-by-name) now get the same envelope as CLI tools;
+        // event tools carry no required arguments today, so their answers are
+        // unchanged, but the ordering holds for any tool added later.
+        string? requiredError = ValidateRequiredArguments(toolName, arguments);
+        if (requiredError != null)
+        {
+            _metrics.RecordError(toolName);
+            _metrics.RecordLatency(toolName, _latencySw.ElapsedMilliseconds);
+            return MakeErrorResponse(id, -32602, requiredError);
+        }
+
+        // Event streaming tools — handled directly (no REPL dispatch)
+        JObject? evtResponse = HandleEventTool(toolName, arguments);
+        if (evtResponse != null)
+        {
+            var evtContent = new JArray { new JObject { ["type"] = "text", ["text"] = evtResponse.ToString(Newtonsoft.Json.Formatting.None) } };
+            return MakeResult(id, new JObject { ["content"] = evtContent, ["isError"] = false });
+        }
+
         // Internal tools with multi-step logic
         JObject? internalResponse = HandleInternalTool(toolName, arguments);
         if (internalResponse != null)
         {
             _metrics.RecordLatency(toolName, _latencySw.ElapsedMilliseconds);
-            var internalContent = new JArray { new JObject { ["type"] = "text", ["text"] = internalResponse.ToString(Newtonsoft.Json.Formatting.None) } };
-            return MakeResult(id, new JObject { ["content"] = internalContent, ["isError"] = false });
+            JObject internalEnvelope = BuildInternalToolEnvelope(internalResponse);
+            if (internalEnvelope["isError"]!.Value<bool>()) _metrics.RecordError(toolName);
+            return MakeResult(id, internalEnvelope);
         }
 
         // EN review #8 — argument sanitization at the MCP boundary.
@@ -687,21 +737,21 @@ public sealed class McpServer
             return MakeErrorResponse(id, -32602, sanitizationError);
         }
 
-        // Reject missing required arguments BEFORE dispatch so we emit
-        // "-32602 Missing required argument: <name>" instead of the misleading
-        // "Unknown tool: …" produced by Build*Command helpers returning null.
-        string? requiredError = ValidateRequiredArguments(toolName, arguments);
-        if (requiredError != null)
-        {
-            _metrics.RecordError(toolName);
-            _metrics.RecordLatency(toolName, _latencySw.ElapsedMilliseconds);
-            return MakeErrorResponse(id, -32602, requiredError);
-        }
-
         // Map tool name to REPL command
         string? commandLine = MapToolToCommand(toolName, arguments);
         if (commandLine == null)
         {
+            if (GetToolSchemaMap().ContainsKey(toolName))
+            {
+                _metrics.RecordError(toolName);
+                _metrics.RecordLatency(toolName, _latencySw.ElapsedMilliseconds);
+                string? diagnosticLineError = GetDiagnosticLineRangeError(toolName, arguments);
+                if (diagnosticLineError is not null)
+                {
+                    return MakeErrorResponse(id, -32602, diagnosticLineError);
+                }
+                return MakeErrorResponse(id, -32602, $"Invalid arguments for tool: {toolName}.");
+            }
             return MakeErrorResponse(id, -32602, $"Unknown tool: {toolName}");
         }
 
@@ -725,6 +775,10 @@ public sealed class McpServer
             ["content"] = content,
             ["isError"] = !result.Success
         };
+        // Stable domain error code (invalid_order_type, invalid_price, …) so
+        // MCP callers do not have to parse the human message.
+        if (!result.Success && !string.IsNullOrEmpty(result.Code))
+            resultObj["code"] = result.Code;
 
         return MakeResult(id, resultObj);
     }
@@ -745,6 +799,21 @@ public sealed class McpServer
         string norm = mt.Trim().ToUpperInvariant();
         if (norm == "FUTURES" || norm == "SPOT") return $" {norm}";
         return ""; // silently ignore garbage; sanitizer handles \r/\n already
+    }
+
+    /// <summary>Forward the optional pair-detail market through the shared command path.</summary>
+    private static string BuildExchangePairDetail(JObject arguments, string profileSuffix)
+    {
+        var parts = new List<string>
+        {
+            "exchange detail", SanitiseToken(arguments["symbol"]?.Value<string>()),
+        };
+        string market = SanitiseToken(arguments["market_type"]?.Value<string>());
+        if (!string.IsNullOrEmpty(market))
+        {
+            parts.Add(market);
+        }
+        return string.Join(" ", parts) + profileSuffix;
     }
 
     /// <summary>Two-mode dispatch for mt_marketdata_ticker:
@@ -788,34 +857,169 @@ public sealed class McpServer
     ///       - must not contain '"' (the interactive REPL parser treats it
     ///         as a quoted-string boundary).
     /// </summary>
+    /// <summary>
+    /// The REPL tokenizer toggles on a double quote and treats an unbalanced
+    /// brace/bracket as a block that swallows following spaces. An argument
+    /// with an odd quote count or an unbalanced bracket would merge the
+    /// trailing " @profile"/" --confirm" into the data token, so it is refused
+    /// at the gateway. Balanced quotes and balanced JSON payloads are allowed.
+    /// </summary>
+    /// <summary>
+    /// Split a value at every Unicode whitespace character and at commas, the
+    /// same boundaries the command builders use. An NBSP or vertical tab before
+    /// a flag or a profile target must not survive as part of a data token.
+    /// </summary>
+    private static System.Collections.Generic.IEnumerable<string> SplitArgumentTokens(string value)
+    {
+        var current = new System.Text.StringBuilder();
+        foreach (char c in value)
+        {
+            if (c == ',' || char.IsWhiteSpace(c))
+            {
+                if (current.Length > 0)
+                {
+                    yield return current.ToString();
+                    current.Clear();
+                }
+            }
+            else
+            {
+                current.Append(c);
+            }
+        }
+        if (current.Length > 0)
+        {
+            yield return current.ToString();
+        }
+    }
+
+    /// <summary>
+    /// Replay the REPL tokenizer's state over a value: a double quote toggles
+    /// only outside a block, braces/brackets nest only outside quotes, and one
+    /// shared depth covers both bracket kinds. The value is safe only when it
+    /// ends outside a quote and at depth zero; otherwise the tokenizer would
+    /// consume the following " @profile"/" --confirm" into the data token.
+    /// </summary>
+    private static bool IsBalancedForParser(string value, out string reason)
+    {
+        reason = string.Empty;
+        int depth = 0;
+        bool inQuotes = false;
+        foreach (char c in value)
+        {
+            if (c == '"' && depth == 0)
+            {
+                inQuotes = !inQuotes;
+                continue;
+            }
+            if (inQuotes)
+            {
+                continue;
+            }
+            if (c == '{' || c == '[')
+            {
+                depth++;
+            }
+            else if (c == '}' || c == ']')
+            {
+                depth--;
+                if (depth < 0)
+                {
+                    reason = "has an unbalanced bracket";
+                    return false;
+                }
+            }
+        }
+        if (inQuotes)
+        {
+            reason = "has an unbalanced quote";
+            return false;
+        }
+        if (depth != 0)
+        {
+            reason = "has an unbalanced bracket";
+            return false;
+        }
+        return true;
+    }
+
     private static string? ValidateArguments(string toolName, Newtonsoft.Json.Linq.JObject arguments)
     {
-        foreach (var prop in arguments.Properties())
+        if (toolName == "mt_algos_create")
         {
-            if (prop.Value.Type != Newtonsoft.Json.Linq.JTokenType.String) continue;
-            string? val = prop.Value.Value<string>();
+            string? createError = ValidateAlgosCreateArguments(arguments);
+            if (createError != null) return createError;
+        }
+
+        // Every string anywhere in the arguments is interpolated into the REPL
+        // line (array elements included: tpsl_ids, profiles, ids). Walk the
+        // whole token tree, not only top-level properties.
+        foreach (Newtonsoft.Json.Linq.JToken token in arguments.DescendantsAndSelf())
+        {
+            if (token.Type != Newtonsoft.Json.Linq.JTokenType.String) continue;
+            string? val = token.Value<string>();
             if (val == null) continue;
+            string where = token.Path;
 
             if (val.IndexOf('\n') >= 0 || val.IndexOf('\r') >= 0)
             {
-                return $"Argument '{prop.Name}' contains a newline; rejected (would inject a second REPL command).";
+                return $"Argument '{where}' contains a newline; rejected (would inject a second REPL command).";
             }
 
-            if (prop.Name == "profile")
+            if (!IsBalancedForParser(val, out string balanceReason))
             {
-                if (val.Length > 0 && val[0] == '@')
+                return $"Argument '{where}' {balanceReason}; rejected (would swallow the profile or confirm suffix).";
+            }
+
+            // Data must not become a command-line flag or choose a profile.
+            // The REPL parser strips quotes and matches flags with
+            // OrdinalIgnoreCase, so validate the tokens it will actually see:
+            // remove quotes, split on whitespace, then reject any token that
+            // starts with '-' (negative numbers excepted) or '@'.
+            string normalized = val.Replace("\"", string.Empty).Replace("'", string.Empty);
+            // Builders also split comma-separated legacy forms and trim every
+            // .NET whitespace character, so split on all Unicode whitespace and
+            // commas: "1,2,@other" and "\u00a0@other" must not hide a target.
+            foreach (string part in SplitArgumentTokens(normalized))
+            {
+                if (part.StartsWith("-", StringComparison.Ordinal) &&
+                    !decimal.TryParse(part, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out _))
                 {
-                    return $"Argument 'profile' must not start with '@'.";
+                    return $"Argument '{where}' contains the command-line flag '{part}'; rejected (data must not become a flag).";
                 }
-                for (int i = 0; i < val.Length; i++)
+                if (part.StartsWith("@", StringComparison.Ordinal))
                 {
-                    char c = val[i];
-                    if (c == ' ' || c == '\t' || c == '"')
-                    {
-                        return $"Argument 'profile' must not contain whitespace or quotes (got: {Newtonsoft.Json.JsonConvert.ToString(val)}).";
-                    }
+                    return $"Argument '{where}' contains the profile target '{part}'; rejected (data must not choose a profile).";
                 }
             }
+        }
+
+        Newtonsoft.Json.Linq.JToken? profileToken = arguments["profile"];
+        if (profileToken?.Type == Newtonsoft.Json.Linq.JTokenType.String)
+        {
+            string val = profileToken.Value<string>() ?? string.Empty;
+            if (val.Length > 0 && val[0] == '@')
+            {
+                return "Argument 'profile' must not start with '@'.";
+            }
+            for (int i = 0; i < val.Length; i++)
+            {
+                char c = val[i];
+                if (c == ' ' || c == '\t' || c == '"')
+                {
+                    return $"Argument 'profile' must not contain whitespace or quotes (got: {Newtonsoft.Json.JsonConvert.ToString(val)}).";
+                }
+            }
+        }
+
+        // Confirmation is an explicit boolean. A string or a number must not be
+        // read as consent.
+        JToken? confirmToken = arguments["confirm"];
+        if (confirmToken != null && confirmToken.Type != JTokenType.Null &&
+            confirmToken.Type != JTokenType.Boolean)
+        {
+            return "Argument 'confirm' must be a boolean.";
         }
         return null;
     }
@@ -856,7 +1060,8 @@ public sealed class McpServer
     /// </summary>
     public static string? MapToolToCommand(string toolName, JObject arguments)
     {
-        string? profile = arguments["profile"]?.Value<string>();
+        JToken? profileToken = arguments["profile"];
+        string? profile = profileToken?.Type == JTokenType.String ? profileToken.Value<string>() : null;
         string? profileSuffix = profile != null ? $" @{profile}" : "";
         string? confirm = arguments["confirm"]?.Value<bool>() == true ? " --confirm" : "";
 
@@ -889,13 +1094,29 @@ public sealed class McpServer
             "mt_core_status" => $"core status{profileSuffix}",
             "mt_core_license" => $"core license{profileSuffix}",
             "mt_core_health" => $"core health{profileSuffix}",
+            "mt_core_readiness" => $"core readiness{profileSuffix}",
             "mt_core_dashboard" => $"core dashboard{profileSuffix}",
+
+            // Optional diagnostic companion. All inputs lower through one bounded command family.
+            "mt_diag_capabilities" => BuildDiagCommand("capabilities", arguments),
+            "mt_diag_health" => BuildDiagCommand("health", arguments),
+            "mt_diag_logs" => BuildDiagCommand("logs", arguments),
+            "mt_diag_guardian_status" => BuildDiagCommand("guardian-status", arguments),
+            "mt_diag_guardian_events" => BuildDiagCommand("guardian-events", arguments),
+            "mt_diag_history_page" => BuildHistoryCommand("page", arguments),
+            "mt_diag_history_close" => BuildHistoryCommand("close", arguments),
+            "mt_diag_history_fleet" => BuildHistoryCommand("fleet", arguments),
+            "mt_diag_fleet_collect" => BuildDiagnosticFleetCommand(arguments),
+            "mt_diag_investigation_start" => BuildInvestigationCommand("start", arguments),
+            "mt_diag_investigation_collect" => BuildInvestigationCommand("collect", arguments),
+            "mt_diag_investigation_export" => BuildInvestigationCommand("export", arguments),
+            "mt_diag_investigation_stop" => BuildInvestigationCommand("stop", arguments),
 
             // Exchange
             "mt_exchange_summary" => $"exchange summary{profileSuffix}",
             "mt_exchange_pairs" => $"exchange pairs{profileSuffix}",
             "mt_exchange_search" => $"exchange search {arguments["query"]?.Value<string>() ?? ""}{profileSuffix}",
-            "mt_exchange_pair_detail" => $"exchange detail {arguments["symbol"]?.Value<string>() ?? ""}{profileSuffix}",
+            "mt_exchange_pair_detail" => BuildExchangePairDetail(arguments, profileSuffix),
 
             // Exchange data queries
             "mt_exchange_ticker24" => $"exchange ticker24 {arguments["symbol"]?.Value<string>() ?? ""}{ResolveTicker24Market(arguments)}{profileSuffix}",
@@ -1102,6 +1323,7 @@ public sealed class McpServer
 
             // Alerts
             "mt_alerts_list" => $"alerts list{profileSuffix}",
+            "mt_subscriptions_status" => $"subscriptions status{profileSuffix}",
             "mt_alerts_subscribe" => $"alerts subscribe{profileSuffix}",
             "mt_alerts_unsubscribe" => $"alerts unsubscribe{profileSuffix}",
             "mt_alerts_history" => $"alerts history{BuildCountArg(arguments)}{profileSuffix}",
@@ -1178,7 +1400,7 @@ public sealed class McpServer
             "mt_folders_add" => $"folders add {SanitiseToken(arguments["name"]?.Value<string>())}{confirm}",
             "mt_folders_edit" => $"folders edit {SanitiseToken(arguments["old_name"]?.Value<string>())} {SanitiseToken(arguments["new_name"]?.Value<string>())}{confirm}",
             "mt_folders_delete" => $"folders delete {SanitiseToken(arguments["name"]?.Value<string>())}{confirm}",
-            "mt_core_restart" => $"core restart{profileSuffix}{confirm}",
+            "mt_core_restart" => $"core restart{profileSuffix}{confirm}{(arguments["wait"] is null ? "" : $" --wait {arguments["wait"]}")}",
             "mt_core_restart_update" => $"core restart-update{profileSuffix}{confirm}",
             "mt_core_clear_orders" => $"core clear-orders{profileSuffix}{confirm}",
             "mt_core_clear_archive" => $"core clear-archive{profileSuffix}{confirm}",
@@ -1218,9 +1440,277 @@ public sealed class McpServer
         };
     }
     /// <summary>
-    /// Build the REPL command string for mt_connection_tag.
-    /// Format: tag <profile> <key> <value>
+    /// Builds an allowlisted, bounded read-only diagnostic command. Numeric
+    /// values must be JSON integers so a string cannot introduce flags or a
+    /// second command at the MCP-to-REPL boundary.
     /// </summary>
+    private static string? BuildDiagCommand(string operation, JObject arguments)
+    {
+        if (arguments["profile"]?.Type != JTokenType.String) return null;
+        string rawProfile = arguments["profile"]!.Value<string>()!;
+        string profile = rawProfile == "<profile>" ? rawProfile : SanitiseToken(rawProfile, allowDot: true);
+        if (string.IsNullOrEmpty(profile) ||
+            (rawProfile != "<profile>" && !string.Equals(profile, rawProfile, StringComparison.Ordinal)))
+        {
+            return null;
+        }
+
+        var parts = new List<string> { "diag", operation, profile };
+        if (arguments.ContainsKey("diag_port"))
+        {
+            if (!TryGetDiagnosticInteger(arguments, "diag_port", 1, 65535, required: false, out int diagnosticPort)) return null;
+            parts.Add("--diag-port");
+            parts.Add(diagnosticPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (arguments.ContainsKey("timeout_ms"))
+        {
+            if (!TryGetDiagnosticInteger(arguments, "timeout_ms", 1, 15000, required: false, out int timeoutMilliseconds)) return null;
+            parts.Add("--timeout-ms");
+            parts.Add(timeoutMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        bool needsLines = operation is "logs" or "guardian-events";
+        if (needsLines)
+        {
+            if (!TryGetDiagnosticInteger(arguments, "lines", 1, 500, required: true, out int lines)) return null;
+            parts.Add("--lines");
+            parts.Add(lines.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        else if (arguments.ContainsKey("lines"))
+        {
+            return null;
+        }
+
+        if (operation == "logs" && arguments.ContainsKey("grep"))
+        {
+            if (!TryGetDiagnosticGrep(arguments["grep"], out string grep)) return null;
+            parts.Add("--grep");
+            parts.Add($"\"{grep}\"");
+        }
+        else if (arguments.ContainsKey("grep"))
+        {
+            return null;
+        }
+
+        return string.Join(" ", parts);
+    }
+
+    private static string? GetDiagnosticLineRangeError(string toolName, JObject arguments)
+    {
+        bool fleetNeedsLines = toolName == "mt_diag_fleet_collect" &&
+            arguments["operation"]?.Type == JTokenType.String &&
+            arguments["operation"]!.Value<string>() is "logs" or "guardian-events";
+        bool requiresLines = toolName is "mt_diag_logs" or "mt_diag_guardian_events" ||
+            fleetNeedsLines;
+        return requiresLines && !TryGetDiagnosticInteger(arguments, "lines", 1, 500, required: true, out _)
+            ? "Diagnostic lines must be between 1 and 500."
+            : null;
+    }
+
+    /// <summary>Builds one explicit, bounded allowlist fleet diagnostic command without an implicit all-profiles form.</summary>
+    private static string? BuildHistoryCommand(string operation, JObject arguments)
+    {
+        bool fleet = operation == "fleet";
+        if (!ContainsOnly(arguments, fleet ? new[] { "requests", "diag_port", "concurrency", "deadline_ms" } : new[] { "profile", "source", "since", "until", "unknown_time", "query_id", "page_lines", "cursor", "sequence", "diag_port", "timeout_ms" })) return null;
+        var parts = new List<string> { "diag", "history", operation };
+        if (fleet)
+        {
+            if (arguments["requests"] is not JArray rows || rows.Count is < 1 or > 128) return null;
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (JToken token in rows)
+            {
+                if (token is not JObject row || !HistoryProfile(row["profile"], out string profile) || !names.Add(profile)) return null;
+                var queryArgs = (JObject)row.DeepClone(); queryArgs.Remove("profile");
+                if (!DiagnosticHistoryQuery.TryParse(queryArgs, out _)) return null;
+            }
+            byte[] encoded = System.Text.Encoding.UTF8.GetBytes(rows.ToString(Newtonsoft.Json.Formatting.None));
+            if (encoded.Length > 64 * 1024) return null;
+            parts.Add("--requests"); parts.Add(Convert.ToBase64String(encoded));
+        }
+        else
+        {
+            if (!HistoryProfile(arguments["profile"], out string profile)) return null;
+            var queryArgs = (JObject)arguments.DeepClone();
+            foreach (string key in new[] { "profile", "diag_port", "timeout_ms" }) queryArgs.Remove(key);
+            if (!queryArgs.ContainsKey("page_lines")) queryArgs["page_lines"] = 200;
+            if (!queryArgs.ContainsKey("sequence")) queryArgs["sequence"] = 0;
+            if (!queryArgs.ContainsKey("cursor")) queryArgs["cursor"] = null;
+            if (!DiagnosticHistoryQuery.TryParse(queryArgs, out DiagnosticHistoryQuery? query) || operation == "close" && query!.Cursor is null) return null;
+            parts.Add(profile);
+            foreach (var pair in query!.ToArgs().Properties())
+            {
+                if (pair.Value.Type == JTokenType.Null || pair.Name == "cursor" && query.Cursor is null) continue;
+                parts.Add("--" + pair.Name.Replace('_', '-'));
+                // Normalize date strings to remove whitespace at the canonical CLI boundary.
+                string value = pair.Name == "since" ? query.Since.ToString("O") : pair.Name == "until" ? query.Until.ToString("O") : pair.Value.ToString();
+                parts.Add(value);
+            }
+        }
+        foreach (var bound in new[] { ("diag_port", 1, 65535), ("timeout_ms", 1, 15000), ("concurrency", 1, 16), ("deadline_ms", 1, 60000) })
+        {
+            if (!arguments.ContainsKey(bound.Item1)) continue;
+            if (!TryGetDiagnosticInteger(arguments, bound.Item1, bound.Item2, bound.Item3, false, out int value)) return null;
+            parts.Add("--" + bound.Item1.Replace('_', '-')); parts.Add(value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        return string.Join(" ", parts);
+    }
+
+    private static bool HistoryProfile(JToken? token, out string profile)
+    {
+        profile = token?.Type == JTokenType.String ? token.Value<string>()! : string.Empty;
+        return profile.Length is > 0 and <= 128 && profile.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');
+    }
+
+    private static string? BuildDiagnosticFleetCommand(JObject arguments)
+    {
+        if (!ContainsOnly(arguments, "profiles", "operation", "diag_port", "concurrency", "deadline_ms", "retry_once", "lines", "grep") || arguments["profiles"] is not JArray profiles || profiles.Count is < 1 or > 128 || arguments["operation"]?.Type != JTokenType.String)
+        {
+            return null;
+        }
+        string[] names = profiles.Values<string?>().ToArray()!;
+        if (names.Any(name => name is null)) return null;
+        var cleanNames = new List<string>(names.Length);
+        foreach (string rawName in names!)
+        {
+            string clean = rawName == "<item>" ? rawName : SanitiseToken(rawName, allowDot: true);
+            if (string.IsNullOrEmpty(clean) || !string.Equals(clean, rawName, StringComparison.Ordinal)) return null;
+            cleanNames.Add(clean);
+        }
+        string operation = arguments["operation"]!.Value<string>()!;
+        bool generatorPlaceholder = operation == "<operation>";
+        if (!generatorPlaceholder && operation is not ("capabilities" or "health" or "logs" or "guardian-status" or "guardian-events")) return null;
+        var parts = new List<string> { "diag", "fleet", "collect", "--profiles", string.Join(",", cleanNames), "--operation", operation };
+        if (arguments.ContainsKey("diag_port"))
+        {
+            if (!TryGetDiagnosticInteger(arguments, "diag_port", 1, 65535, required: false, out int port)) return null;
+            parts.Add("--diag-port");
+            parts.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (arguments.ContainsKey("concurrency"))
+        {
+            if (!TryGetDiagnosticInteger(arguments, "concurrency", 1, 16, required: false, out int concurrency)) return null;
+            parts.Add("--concurrency");
+            parts.Add(concurrency.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (arguments.ContainsKey("deadline_ms"))
+        {
+            if (!TryGetDiagnosticInteger(arguments, "deadline_ms", 1, 60000, required: false, out int deadline)) return null;
+            parts.Add("--deadline-ms");
+            parts.Add(deadline.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (arguments["retry_once"]?.Type == JTokenType.Boolean)
+        {
+            if (arguments["retry_once"]!.Value<bool>()) parts.Add("--retry-once");
+        }
+        else if (arguments.ContainsKey("retry_once")) return null;
+
+        bool needsLines = operation is "logs" or "guardian-events";
+        if (needsLines || generatorPlaceholder && arguments.ContainsKey("lines"))
+        {
+            if (!TryGetDiagnosticInteger(arguments, "lines", 1, 500, required: needsLines, out int lines)) return null;
+            if (arguments.ContainsKey("lines"))
+            {
+                parts.Add("--lines");
+                parts.Add(lines.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+        }
+        else if (arguments.ContainsKey("lines")) return null;
+        if (operation == "logs" || generatorPlaceholder && arguments.ContainsKey("grep"))
+        {
+            if (arguments.ContainsKey("grep"))
+            {
+                if (!TryGetDiagnosticGrep(arguments["grep"], out string grep)) return null;
+                parts.Add("--grep");
+                parts.Add($"\"{grep}\"");
+            }
+        }
+        else if (arguments.ContainsKey("grep")) return null;
+        return string.Join(" ", parts);
+    }
+
+    private static bool TryGetDiagnosticInteger(JObject arguments, string name, int minimum, int maximum, bool required, out int value)
+    {
+        value = default;
+        if (!arguments.TryGetValue(name, out JToken? token)) return !required;
+        if (token.Type != JTokenType.Integer) return false;
+        string numericText = System.Convert.ToString(((JValue)token).Value, System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
+        if (!long.TryParse(numericText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long numeric) ||
+            numeric < minimum || numeric > maximum) return false;
+        value = (int)numeric;
+        return true;
+    }
+
+    private static string? BuildInvestigationCommand(string operation, JObject arguments)
+    {
+        if (operation is "export" or "stop")
+        {
+            if (!ContainsOnly(arguments, "session_id") || arguments["session_id"]?.Type != JTokenType.String) return null;
+            string? rawId = arguments["session_id"]!.Value<string>();
+            return Guid.TryParseExact(rawId, "N", out Guid sessionId) ? $"diag investigation {operation} {sessionId:N}" : null;
+        }
+
+        if (arguments["profile"]?.Type != JTokenType.String) return null;
+        string rawProfile = arguments["profile"]!.Value<string>()!;
+        string profile = rawProfile == "<profile>" ? rawProfile : SanitiseToken(rawProfile, allowDot: true);
+        if (string.IsNullOrEmpty(profile) || (rawProfile != "<profile>" && !string.Equals(profile, rawProfile, StringComparison.Ordinal))) return null;
+
+        if (operation == "start")
+        {
+            if (!ContainsOnly(arguments, "profile", "ttl_seconds", "event_types") || !TryGetDiagnosticInteger(arguments, "ttl_seconds", 1, 300, required: true, out int ttlSeconds)) return null;
+            if (arguments["event_types"] is not JArray eventTypes || eventTypes.Count is < 1 or > 4) return null;
+            string[] allowed = { "connection_established", "connection_lost", "connection_error", "core_status" };
+            string[] values = eventTypes.Values<string?>().ToArray()!;
+            if (values.Any(value => value is null || !allowed.Contains(value, StringComparer.Ordinal)) || values.Distinct(StringComparer.Ordinal).Count() != values.Length) return null;
+            return $"diag investigation start {profile} --ttl-seconds {ttlSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture)} --event-types {string.Join(",", values)}";
+        }
+
+        if (operation == "collect")
+        {
+            if (!ContainsOnly(arguments, "profile", "diag_port", "deadline_ms", "hash")) return null;
+            var parts = new List<string> { "diag", "investigation", "collect", profile };
+            if (arguments.ContainsKey("diag_port"))
+            {
+                if (!TryGetDiagnosticInteger(arguments, "diag_port", 1, 65535, required: false, out int port)) return null;
+                parts.Add("--diag-port");
+                parts.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            if (arguments.ContainsKey("deadline_ms"))
+            {
+                if (!TryGetDiagnosticInteger(arguments, "deadline_ms", 1, 60000, required: false, out int deadline)) return null;
+                parts.Add("--deadline-ms");
+                parts.Add(deadline.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            if (arguments.ContainsKey("hash"))
+            {
+                if (arguments["hash"]?.Type != JTokenType.Boolean) return null;
+                if (arguments["hash"]!.Value<bool>()) parts.Add("--hash");
+            }
+            return string.Join(" ", parts);
+        }
+
+        return null;
+    }
+
+    private static bool ContainsOnly(JObject arguments, params string[] names) => arguments.Properties().All(property => names.Contains(property.Name, StringComparer.Ordinal));
+
+    private static bool TryGetDiagnosticGrep(JToken? token, out string grep)
+    {
+        grep = string.Empty;
+        if (token?.Type != JTokenType.String) return false;
+        string? raw = token.Value<string>();
+        if (string.IsNullOrEmpty(raw) || raw.IndexOfAny(new[] { '\r', '\n', '"' }) >= 0) return false;
+        try
+        {
+            if (new UTF8Encoding(false, true).GetByteCount(raw) > 512) return false;
+        }
+        catch (EncoderFallbackException)
+        {
+            return false;
+        }
+        grep = raw;
+        return true;
+    }
+
     /// <summary>Build: algos start-verify <id> [wait_secs] [@profile]</summary>
     /// <summary>Build: algos verify <id> [@profile]</summary>
     private static string? BuildVerifyCommand(JObject arguments, string profileSuffix)
@@ -1244,6 +1734,10 @@ public sealed class McpServer
         return $"algos start-verify {id}{waitArg}{profileSuffix}";
     }
 
+    /// <summary>
+    /// Build the REPL command string for mt_connection_tag.
+    /// Format: tag <profile> <key> <value>
+    /// </summary>
     private static string? BuildTagCommand(JObject arguments)
     {
         string? p    = arguments["profile"]?.Value<string>();
@@ -1559,23 +2053,157 @@ public sealed class McpServer
         return string.Join(" ", parts) + confirm;
     }
 
+    /// <summary>
+    /// Argument names mt_algos_create accepts (mirrors its inputSchema in
+    /// Core/ToolRegistry.cs). Anything else is rejected rather than silently
+    /// ignored: e.g. <c>signature=VG</c> used to be dropped and the first
+    /// algo of the group_type (a VA) was cloned instead. The signature filter
+    /// is <c>preset_name</c>.
+    /// </summary>
+    public static readonly IReadOnlyList<string> AlgosCreateAcceptedArguments = new[]
+    {
+        "profile", "algo_type", "preset_name", "source_algo_id", "new_name",
+        "overrides_json", "force", "no_dry_run", "confirm",
+    };
+
+    private static readonly HashSet<string> AlgosCreateAlgoTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SHOTS", "SHOT_DETECT", "AVERAGES", "WATCHERS", "SIGNALS", "SAVER", "DEPTHSHOTS", "VECTOR",
+    };
+
+    /// <summary>
+    /// Returns an error naming each unknown mt_algos_create argument and
+    /// listing the accepted names, or null when every argument is known.
+    /// </summary>
+    public static string? ValidateAlgosCreateArguments(JObject arguments)
+    {
+        var unknown = arguments.Properties()
+            .Select(p => p.Name)
+            .Where(n => !AlgosCreateAcceptedArguments.Contains(n, StringComparer.Ordinal))
+            .ToList();
+        if (unknown.Count > 0)
+        {
+            string hint = unknown.Contains("signature", StringComparer.OrdinalIgnoreCase)
+                ? " To filter by signature (e.g. VG), use preset_name."
+                : "";
+            return $"mt_algos_create: unknown argument(s) {string.Join(", ", unknown.Select(n => $"'{n}'"))} rejected." +
+                   hint + $" Accepted arguments: {string.Join(", ", AlgosCreateAcceptedArguments)}.";
+        }
+
+        // Every value below is interpolated into a REPL line and re-parsed by
+        // ParseFlagsList. A value the builder would drop silently changes what
+        // gets cloned, and a flag-shaped value becomes a real flag, so reject
+        // instead of dropping.
+
+        // algo_type: the builder only emits an allow-listed group name. An
+        // unknown value used to be dropped, so a source_algo_id call cloned
+        // ahead with the bogus type silently ignored.
+        JToken? algoToken = arguments["algo_type"];
+        if (algoToken != null && algoToken.Type != JTokenType.Null)
+        {
+            string algoType = algoToken.ToString().Trim();
+            if (algoType.Length == 0 || !AlgosCreateAlgoTypes.Contains(algoType))
+                return $"mt_algos_create: algo_type_unknown: algo_type '{algoToken}' rejected: it must be one of " +
+                       $"{string.Join("|", AlgosCreateAlgoTypes)}.";
+        }
+
+        // new_name: a cleaned form starting with '-' or containing "--" would
+        // be read as a flag (new_name="--no-dry-run" turned a dry run into a
+        // commit). Reject the shape, not a list of known flags.
+        JToken? newNameToken = arguments["new_name"];
+        if (newNameToken != null && newNameToken.Type != JTokenType.Null)
+        {
+            string cleaned = CleanAlgoNewName(newNameToken.ToString());
+            // A name made only of stripped characters ("///") would be dropped
+            // by the builder and silently replaced by the default name.
+            if (cleaned.Length == 0)
+                return $"mt_algos_create: new_name '{newNameToken}' rejected: nothing is left after removing " +
+                       "unsupported characters (allowed: letters, digits, spaces, '-', '_', '.'). Omit new_name for the default.";
+            if (IsFlagShapedName(cleaned))
+                return $"mt_algos_create: new_name '{cleaned}' rejected: a name that starts with '-' or contains '--' " +
+                       "would be parsed as a command flag. Choose a name without a leading '-' or a '--' sequence.";
+        }
+
+        // preset_name is a signature code (VG, AV, ...). A value with
+        // whitespace ("Vector Group") used to be dropped, falling back to
+        // auto-discovery, which could clone a VA when VG was meant.
+        JToken? presetToken = arguments["preset_name"];
+        if (presetToken != null && presetToken.Type != JTokenType.Null)
+        {
+            string preset = presetToken.ToString();
+            if (preset.Any(char.IsWhiteSpace))
+                return $"mt_algos_create: preset_name '{preset}' rejected: it contains whitespace. Use the signature " +
+                       "code (e.g. 'VG' for Vector Group, 'VA' for Vector), not a display name.";
+            // Also blocks a flag-shaped value ("--no-dry-run"), which would
+            // otherwise be emitted as `--signature --no-dry-run`.
+            if (!IsSignatureCode(preset))
+                return $"mt_algos_create: preset_name '{preset}' rejected: it must be a letters/digits signature " +
+                       "code (e.g. 'VG', 'VA', 'AG', 'AV').";
+        }
+
+        // source_algo_id: a present but non-numeric value used to be dropped,
+        // falling back to auto-discovery (first group_type match).
+        JToken? sourceToken = arguments["source_algo_id"];
+        if (sourceToken != null && sourceToken.Type != JTokenType.Null)
+        {
+            string sourceRaw = sourceToken.ToString();
+            if (!long.TryParse(sourceRaw, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out long sourceId) || sourceId <= 0)
+                return $"mt_algos_create: source_algo_id '{sourceRaw}' rejected: it must be a positive integer " +
+                       "algorithm id. Omit it to auto-discover by algo_type + preset_name.";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The new_name sanitizer shared by the gateway validator and the command
+    /// builder: keeps [A-Za-z0-9-_.] and spaces (display names like
+    /// "Vector BTC 5m"), strips everything else so no quote reaches the REPL
+    /// line, and collapses runs of spaces.
+    /// </summary>
+    public static string CleanAlgoNewName(string raw)
+    {
+        string kept = new string(raw.Where(c => char.IsLetterOrDigit(c) || c == ' ' || c == '-' || c == '_' || c == '.').ToArray());
+        return string.Join(" ", kept.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    /// <summary>True when a cleaned new_name would be read as a REPL flag:
+    /// it starts with '-' or contains "--" anywhere (shape, not a list of
+    /// known flags).</summary>
+    public static bool IsFlagShapedName(string cleaned)
+        => AlgoTypeNames.IsFlagShaped(cleaned);
+
+    /// <summary>A signature code: non-empty, ASCII letters and digits only.</summary>
+    private static bool IsSignatureCode(string value)
+        => value.Length > 0 && value.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9'));
+
     private static string BuildAlgosCreateCommand(JObject arguments, string profileSuffix, string confirm)
     {
         var parts = new List<string> { "algos create" };
-        string? algoType = arguments["algo_type"]?.Value<string>()?.ToUpperInvariant();
+        string? algoType = arguments["algo_type"]?.Value<string>()?.Trim()?.ToUpperInvariant();
         if (algoType is "SHOTS" or "SHOT_DETECT" or "AVERAGES" or "WATCHERS" or "SIGNALS" or "SAVER" or "DEPTHSHOTS" or "VECTOR")
             parts.Add($"--algo-type {algoType}");
+        // The gateway (ValidateAlgosCreateArguments) rejects a malformed
+        // preset_name / source_algo_id / new_name before this runs. The guards
+        // below only keep this public builder from ever emitting a flag-shaped
+        // token when it is called without that validation.
         string? presetName = arguments["preset_name"]?.Value<string>();
-        if (!string.IsNullOrWhiteSpace(presetName) && !presetName.Contains(' '))
+        if (!string.IsNullOrEmpty(presetName) && IsSignatureCode(presetName))
             parts.Add($"--signature {presetName}");
         string? sourceId = arguments["source_algo_id"]?.Value<string>();
-        if (!string.IsNullOrWhiteSpace(sourceId) && long.TryParse(sourceId, out _))
-            parts.Add($"--source-id {sourceId}");
+        if (!string.IsNullOrWhiteSpace(sourceId) && long.TryParse(sourceId, out long sourceIdValue) && sourceIdValue > 0)
+            parts.Add($"--source-id {sourceIdValue}");
         string? newName = arguments["new_name"]?.Value<string>();
         if (!string.IsNullOrWhiteSpace(newName))
         {
-            string cleanName = new string(newName.Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.').ToArray());
-            if (cleanName.Length > 0) parts.Add($"--new-name {cleanName}");
+            // Spaces are allowed (display names like "Vector BTC 5m"); every
+            // other non [A-Za-z0-9-_.] character is still stripped, so no quote
+            // can reach the REPL line. Runs of spaces collapse to one; a name
+            // containing a space is quoted so the REPL parser keeps it one token.
+            string cleanName = CleanAlgoNewName(newName);
+            if (cleanName.Length > 0 && !IsFlagShapedName(cleanName))
+                parts.Add(cleanName.Contains(' ') ? $"--new-name \"{cleanName}\"" : $"--new-name {cleanName}");
         }
         string? overrides = arguments["overrides_json"]?.Value<string>();
         if (!string.IsNullOrWhiteSpace(overrides))
@@ -2256,6 +2884,89 @@ public sealed class McpServer
 
     // ── Internal multi-step tools ───────────────────────────────────────────
 
+    /// <summary>
+    /// Build the MCP envelope for an internal tool body from one rule: a
+    /// non-null, non-empty TOP-LEVEL <c>error</c> means the call failed.
+    /// This replaces a three-name allowlist that let every other internal
+    /// error body pass as <c>isError:false</c> — including the
+    /// <c>mt_alerts_save/delete/set_running</c> write refusals, whose
+    /// <c>error</c> is the refusal code.
+    ///
+    /// Only the top-level <c>error</c> counts. Nested <c>error</c> /
+    /// <c>error_message</c> fields stay data (mt_reports_status exposes a
+    /// past request's <c>error_message</c>). The envelope <c>code</c> is the
+    /// body's <c>code</c> when present, otherwise the stable leading token of
+    /// the error (<c>no_connection: …</c> → <c>no_connection</c>); free-text
+    /// errors carry no code (see <see cref="LeadingErrorCode"/>).
+    /// </summary>
+    private static JObject BuildInternalToolEnvelope(JObject body)
+    {
+        var content = new JArray
+        {
+            new JObject { ["type"] = "text", ["text"] = body.ToString(Formatting.None) }
+        };
+
+        bool isError = TryGetTopLevelError(body, out string? errorText);
+
+        string? code = null;
+        if (body.TryGetValue("code", out JToken? codeTok) && codeTok.Type == JTokenType.String)
+            code = codeTok.ToString();
+        // A caller-facing code must be a stable token, not a sentence: use the
+        // body's code when present, otherwise the leading identifier before a
+        // colon (no_connection: ...) or a bare token (unconfirmed). Free-text
+        // errors such as "Failed to get settings: ..." carry no code.
+        if (isError && string.IsNullOrEmpty(code)) code = LeadingErrorCode(errorText!);
+
+        var envelope = new JObject { ["content"] = content, ["isError"] = isError };
+        if (!string.IsNullOrEmpty(code)) envelope["code"] = code;
+        return envelope;
+    }
+
+    /// <summary>
+    /// Extract a stable error-code token from an error string: the leading
+    /// <c>[a-z][a-z0-9_]*</c> token when the string is that token alone or is
+    /// followed by a colon. Returns null for free text ("No active
+    /// connection", "Failed to get settings: …").
+    /// </summary>
+    private static string? LeadingErrorCode(string errorText)
+    {
+        int colon = errorText.IndexOf(':');
+        string token = colon >= 0 ? errorText[..colon] : errorText;
+        if (token.Length == 0 || token.Length > 64) return null;
+        if (token[0] < 'a' || token[0] > 'z') return null;
+        foreach (char c in token)
+        {
+            bool valid = c is (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_';
+            if (!valid) return null;
+        }
+        return token;
+    }
+
+    /// <summary>
+    /// True when the body carries a non-null, non-empty top-level
+    /// <c>error</c>. Absent, <c>null</c>, empty and whitespace-only values are
+    /// success markers — several internal tools emit <c>"error": null</c> on
+    /// the accepted path.
+    /// </summary>
+    private static bool TryGetTopLevelError(JObject body, out string? error)
+    {
+        if (body.TryGetValue("error", out JToken? tok) &&
+            tok.Type != JTokenType.Null &&
+            tok.Type != JTokenType.Undefined)
+        {
+            string text = tok.Type == JTokenType.String
+                ? tok.Value<string>() ?? string.Empty
+                : tok.ToString(Formatting.None);
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                error = text;
+                return true;
+            }
+        }
+        error = null;
+        return false;
+    }
+
     private JObject? HandleInternalTool(string toolName, JObject arguments)
     {
         return toolName switch
@@ -2289,9 +3000,32 @@ public sealed class McpServer
             "mt_config_import_algos" => HandleConfigImportAlgos(arguments),      // Direct JSON import
             "mt_algos_snapshot"      => HandleAlgosSnapshot(arguments),         // State reconciliation
             "mt_algos_group_by_name" => HandleAlgosGroupByName(arguments),      // State reconciliation
+            // Advertised but unwired. Both names must have a dispatch path;
+            // the stub keeps the catalogue intact (265 command-surface tools /
+            // 54 gated) and answers a structured not_implemented instead of
+            // "Unknown tool".
+            "mt_watchdog_status"       => WatchdogNotImplemented("mt_watchdog_status"),
+            "mt_watchdog_token_update" => WatchdogNotImplemented("mt_watchdog_token_update"),
             _ => null
         };
     }
+
+    /// <summary>
+    /// Structured refusal for the two advertised watchdog placeholders.
+    /// Before this stub <c>mt_watchdog_status</c> fell through to
+    /// "Unknown tool" and <c>mt_watchdog_token_update</c> only ever reached
+    /// the confirm gate. The registry entry stays (265 command-surface tools /
+    /// 54 gated); every advertised name now has a dispatch path and callers get
+    /// a machine-readable refusal instead of a routing failure.
+    /// </summary>
+    private static JObject WatchdogNotImplemented(string toolName) => new()
+    {
+        ["error"] = "not_implemented",
+        ["code"] = "not_implemented",
+        ["message"] = $"{toolName} is a placeholder: no watchdog handler exists in this build. " +
+                      "It needs a watchdog-mode MTCore instance and the client-side watchdog " +
+                      "connection described in docs/watchdog-integration.md.",
+    };
 
     // Return metrics as JSON
     private JObject HandleMetricsGet() => _metrics.ToJson();
@@ -2472,6 +3206,14 @@ public sealed class McpServer
         string? from = arguments["from"]?.Value<string>();
         string? to   = arguments["to"]?.Value<string>();
         (long unixFrom, long unixTo, string rangeLabel) = ResolveDateRange(period, from, to);
+        if (unixFrom < 0)
+        {
+            return new JObject
+            {
+                ["error"] = $"invalid_date: {rangeLabel}",
+                ["code"] = "invalid_date",
+            };
+        }
 
         // ── Optional filters.
         string symbol     = arguments["symbol"]?.Value<string>() ?? "";
@@ -2485,7 +3227,7 @@ public sealed class McpServer
         int maxRows       = Math.Clamp(arguments["max_rows"]?.Value<int>() ?? 200, 1, 5000);
 
         string filterSummary =
-            $"range={rangeLabel} sym={symbol} algo={algo} sig={sig} closedBy={closedBy.Count} " +
+            $"range={rangeLabel} fromMs={unixFrom} toMs={unixTo} sym={symbol} algo={algo} sig={sig} closedBy={closedBy.Count} " +
             $"market={marketTypes.Count} side={orderSides.Count} mode={tradeMode} excludeEmu={excludeEmu} maxRows={maxRows}";
 
         var entry = Core.ReportsRequestRegistry.Begin(profile ?? "(default)", filterSummary);
@@ -2527,9 +3269,27 @@ public sealed class McpServer
             };
         }
 
-        var reports = reportList.reports ?? new List<MTShared.Network.ReportData>();
-        int totalRows = reports.Count;
-        int includedRows = Math.Min(totalRows, maxRows);
+        var wireRows = reportList.reports ?? new List<MTShared.Network.ReportData>();
+        int totalRows = wireRows.Count;
+        string? buildWarning = conn.CoreStatusStore.BuildMismatchWarning();
+        var reports = Core.ReportRows.Readable(wireRows, out int droppedRows);
+
+        if (reports.Count == 0 && totalRows > 0)
+        {
+            Core.ReportsRequestRegistry.Error(entry.RequestId, "rows_unreadable");
+            return new JObject
+            {
+                ["error"] = $"reports_query_failed: all {totalRows} row(s) could not be decoded. " +
+                            "The connected core build may differ from the pinned client assemblies; " +
+                            "re-pin the vendor assemblies before trusting a report.",
+                ["code"] = "read_failed",
+                ["request_id"] = entry.RequestId,
+                ["dropped_rows"] = droppedRows,
+                ["build_mismatch_warning"] = buildWarning,
+            };
+        }
+
+        int includedRows = Math.Min(reports.Count, maxRows);
 
         if (asCsv)
         {
@@ -2563,7 +3323,9 @@ public sealed class McpServer
                 ["request_id"] = entry.RequestId,
                 ["row_count"] = includedRows,
                 ["total_rows_on_wire"] = totalRows,
-                ["truncated"] = totalRows > includedRows,
+                ["dropped_rows"] = droppedRows,
+                ["build_mismatch_warning"] = buildWarning,
+                ["truncated"] = reports.Count > includedRows,
                 ["range"] = rangeLabel,
                 ["csv"] = csv.ToString(),
             };
@@ -2601,7 +3363,9 @@ public sealed class McpServer
             ["request_id"] = entry.RequestId,
             ["row_count"] = includedRows,
             ["total_rows_on_wire"] = totalRows,
-            ["truncated"] = totalRows > includedRows,
+            ["dropped_rows"] = droppedRows,
+            ["build_mismatch_warning"] = buildWarning,
+            ["truncated"] = reports.Count > includedRows,
             ["range"] = rangeLabel,
             ["filter_summary"] = filterSummary,
             ["summary"] = new JObject
@@ -2610,7 +3374,35 @@ public sealed class McpServer
                 ["order_count"]  = reportList.orderCount,
                 ["deleted_count"] = reportList.deletedCount,
             },
+            ["trade_summary"] = TradeSummaryJson(reports.Take(includedRows)),
             ["rows"] = rows,
+        };
+    }
+
+    /// <summary>
+    /// The funding classification, applied to the rows this response carries: funding
+    /// rows are ledger entries (net P&L only), never trades.
+    /// </summary>
+    private static JObject TradeSummaryJson(IEnumerable<MTShared.Network.ReportData> rows)
+    {
+        Core.ReportSummary s = Core.ReportSummaryCalculator.FromReports(rows);
+        return new JObject
+        {
+            ["ledger_rows"]        = s.LedgerRows,
+            ["trades"]             = s.TradeRows,
+            ["funding_rows"]       = s.FundingRows,
+            ["wins"]               = s.Wins,
+            ["losses"]             = s.Losses,
+            ["breakeven"]          = s.Breakeven,
+            ["win_rate"]           = Math.Round(s.WinRate, 2),
+            ["net_pnl_usdt"]       = Math.Round(s.NetPnlUsdt, 4),
+            ["gross_pnl_usdt"]     = Math.Round(s.GrossPnlUsdt, 4),
+            ["fees_usdt"]          = Math.Round(s.FeesUsdt, 4),
+            ["funding_usdt"]       = Math.Round(s.FundingUsdt, 4),
+            ["avg_trade_pnl_usdt"] = Math.Round(s.AvgPnlUsdt, 4),
+            ["avg_order_usdt"]     = Math.Round(s.AvgOrderUsdt, 4),
+            ["best_trade_usdt"]    = Math.Round(s.BestTradeUsdt, 4),
+            ["worst_trade_usdt"]   = Math.Round(s.WorstTradeUsdt, 4),
         };
     }
 
@@ -2677,28 +3469,13 @@ public sealed class McpServer
     // Reports-query helpers.
     private static (long unixFrom, long unixTo, string label) ResolveDateRange(string period, string? from, string? to)
     {
-        DateTime utcNow = DateTime.UtcNow;
-        if (!string.IsNullOrEmpty(from))
+        // One shared calculation with the CLI/export/CSV paths, in epoch
+        // MILLISECONDS — the unit the Core boundary takes.
+        if (!Core.ReportDateRangeResolver.TryResolve(period, from, to, DateTime.UtcNow, out Core.ReportDateRange range, out string? error))
         {
-            DateTime fDt = DateTime.SpecifyKind(DateTime.Parse(from!, System.Globalization.CultureInfo.InvariantCulture), DateTimeKind.Utc);
-            DateTime tDt = !string.IsNullOrEmpty(to)
-                ? DateTime.SpecifyKind(DateTime.Parse(to!, System.Globalization.CultureInfo.InvariantCulture), DateTimeKind.Utc)
-                : utcNow;
-            return (new DateTimeOffset(fDt).ToUnixTimeSeconds(),
-                    new DateTimeOffset(tDt).ToUnixTimeSeconds(),
-                    $"{from} .. {to ?? utcNow.ToString("yyyy-MM-dd")}");
+            return (-1, -1, error!);
         }
-        long nowSec = new DateTimeOffset(utcNow).ToUnixTimeSeconds();
-        long windowSec = period.ToLowerInvariant() switch
-        {
-            "today" => 86400,
-            "24h"   => 86400,
-            "7d"    => 7 * 86400,
-            "30d"   => 30 * 86400,
-            "90d"   => 90 * 86400,
-            _       => 86400,
-        };
-        return (nowSec - windowSec, nowSec, period);
+        return (range.FromMs, range.ToMs, range.Label);
     }
 
     private static List<T> ParseEnumList<T>(string? csv) where T : struct, Enum
@@ -2869,18 +3646,107 @@ public sealed class McpServer
             lastAlertTime = 0,
         };
 
+        // A read-back must prove THIS request, not find an older alert with the
+        // same name: ids are monotonic, so a create has to come back above the
+        // highest id seen before the send, and an update has to match its id.
+        long maxIdBefore = 0;
+        foreach (MTShared.Network.AlertInfoData existing in conn.AlertStore.GetAll())
+        {
+            if (existing.id > maxIdBefore) maxIdBefore = existing.id;
+        }
+
         string serverMsg = conn.SendAlertsSave(new List<MTShared.Network.AlertInfoData> { alert });
+        VendorOutcome saveOutcome = VendorReply.Classify(serverMsg, out string? saveCode);
+        bool saveAccepted = saveOutcome is VendorOutcome.Applied or VendorOutcome.NoChange or VendorOutcome.AlreadyAbsent;
+        string saveEvidence = "vendor reply";
+        long savedId = alertId > 0 ? alertId : 0;
+        if (!saveAccepted &&
+            ReadBackAlert(conn, name, symbol, alertId > 0 ? alertId : 0, maxIdBefore, out savedId, out string saveHow))
+        {
+            saveAccepted = true;
+            saveCode = "applied";
+            saveEvidence = saveHow;
+        }
         return new JObject
         {
-            ["ok"] = true,
+            // ok stays readable for existing alert consumers; success is the same
+            // value, never a second opinion.
+            ["ok"] = saveAccepted,
+            ["success"] = saveAccepted,
+            ["outcome"] = saveCode ?? saveOutcome.ToString().ToLowerInvariant(),
+            ["evidence"] = saveEvidence,
+            ["error"] = saveAccepted ? null : (saveCode ?? "unconfirmed"),
             ["message"] = serverMsg,
             ["alert"] = new JObject
             {
                 ["name"] = name, ["symbol"] = symbol, ["market_type"] = marketType.ToString(),
                 ["condition_type"] = condType.ToString(), ["direction"] = dirType.ToString(),
                 ["ref_price"] = refPrice, ["change_value"] = changeVal, ["alert_id_in"] = alertId,
+                ["alert_id"] = savedId,
             },
         };
+    }
+
+    /// <summary>
+    /// Alert mutations on this wire revision reply with an empty message, which
+    /// proves nothing. Read the book back through the alerts subscription instead
+    /// of either claiming success or leaving the caller stuck on "unconfirmed"
+    /// (a verified book change counts).
+    /// </summary>
+    private bool ReadBackAlert(CoreConnection conn, string name, string symbol, long expectedId, long minNewId,
+        out long id, out string how)
+    {
+        id = 0;
+        how = "no read-back";
+        if (!conn.IsAlertsSubscribed)
+        {
+            conn.SubscribeAlerts();
+        }
+
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(2500);
+        while (DateTime.UtcNow < deadline)
+        {
+            foreach (MTShared.Network.AlertInfoData alert in conn.AlertStore.GetAll())
+            {
+                bool matches = expectedId > 0
+                    ? alert.id == expectedId
+                    : alert.id > minNewId &&
+                      string.Equals(alert.name, name, StringComparison.OrdinalIgnoreCase) &&
+                      string.Equals(alert.symbol, symbol, StringComparison.OrdinalIgnoreCase);
+                if (matches)
+                {
+                    id = alert.id;
+                    how = expectedId > 0
+                        ? "read back from the alerts subscription: id matches"
+                        : $"read back from the alerts subscription: new id above {minNewId}";
+                    return true;
+                }
+            }
+            System.Threading.Thread.Sleep(150);
+        }
+
+        how = "alerts subscription does not show it after 2.5s";
+        return false;
+    }
+
+    private bool ReadBackAlertsGone(CoreConnection conn, IReadOnlyCollection<long> ids, out string how)
+    {
+        how = "no read-back";
+        if (ids.Count == 0) { how = "nothing to read back"; return true; }
+        if (!conn.IsAlertsSubscribed) conn.SubscribeAlerts();
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(2500);
+        while (DateTime.UtcNow < deadline)
+        {
+            bool anyStillThere = conn.AlertStore.GetAll().Any(a => ids.Contains(a.id));
+            if (!anyStillThere)
+            {
+                how = "read back from the alerts subscription: ids absent";
+                return true;
+            }
+            System.Threading.Thread.Sleep(150);
+        }
+        how = "ids still present after 2.5s";
+        return false;
     }
 
     private JObject HandleAlertsDelete(JObject arguments)
@@ -2896,9 +3762,22 @@ public sealed class McpServer
             return new JObject { ["error"] = "either alert_ids (csv) or apply_to_all=true is required" };
 
         string serverMsg = conn.SendAlertsDelete(ids, applyToAll);
+        VendorOutcome deleteOutcome = VendorReply.Classify(serverMsg, out string? deleteCode);
+        bool deleteAccepted = deleteOutcome is VendorOutcome.Applied or VendorOutcome.NoChange or VendorOutcome.AlreadyAbsent;
+        string deleteEvidence = "vendor reply";
+        if (!deleteAccepted && !applyToAll && ReadBackAlertsGone(conn, ids, out string deleteHow))
+        {
+            deleteAccepted = true;
+            deleteCode = "applied";
+            deleteEvidence = deleteHow;
+        }
         return new JObject
         {
-            ["ok"] = true,
+            ["ok"] = deleteAccepted,
+            ["success"] = deleteAccepted,
+            ["outcome"] = deleteCode ?? deleteOutcome.ToString().ToLowerInvariant(),
+            ["evidence"] = deleteEvidence,
+            ["error"] = deleteAccepted ? null : (deleteCode ?? "unconfirmed"),
             ["message"] = serverMsg,
             ["deleted_ids"] = new JArray(ids.ConvertAll(x => (JToken)x)),
             ["apply_to_all"] = applyToAll,
@@ -2919,9 +3798,14 @@ public sealed class McpServer
             return new JObject { ["error"] = "either alert_ids (csv) or apply_to_all=true is required" };
 
         string serverMsg = conn.SendAlertsSetRunning(ids, running, applyToAll);
+        VendorOutcome runOutcome = VendorReply.Classify(serverMsg, out string? runCode);
+        bool runAccepted = runOutcome is VendorOutcome.Applied or VendorOutcome.NoChange or VendorOutcome.AlreadyAbsent;
         return new JObject
         {
-            ["ok"] = true,
+            ["ok"] = runAccepted,
+            ["success"] = runAccepted,
+            ["outcome"] = runCode ?? runOutcome.ToString().ToLowerInvariant(),
+            ["error"] = runAccepted ? null : (runCode ?? "unconfirmed"),
             ["message"] = serverMsg,
             ["targeted_ids"] = new JArray(ids.ConvertAll(x => (JToken)x)),
             ["apply_to_all"] = applyToAll,
@@ -3244,7 +4128,7 @@ public sealed class McpServer
         CommandResult algosResult = _registry.Dispatch($"algos list{profileSuffix}");
 
         string snapshotDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            HomePaths.UserProfile,
             ".mt-snapshots"
         );
         Directory.CreateDirectory(snapshotDir);
@@ -3276,27 +4160,27 @@ public sealed class McpServer
         };
     }
 
-    // Restore settings from a snapshot file
+    // Restore settings from a snapshot file.
+    //
+    // Validation runs before the confirm gate so that a malformed snapshot is
+    // reported as invalid_snapshot during a dry run instead of previewing a
+    // restore that can never apply. Both settings shapes are accepted:
+    //   * object — { "Key": value, ... }                     (hand-edited/export)
+    //   * list   — [ {Key, Value}, ... ]                     (what `settings get`
+    //              returns, and therefore what mt_config_snapshot writes today)
+    // The dry run reports the setting count as a top-level integer so callers
+    // can verify the preview against the file without applying it.
     private JObject HandleConfigRestore(JObject arguments)
     {
         string? path = arguments["path"]?.Value<string>();
         bool confirm = arguments["confirm"]?.Value<bool>() == true;
         string? profile = arguments["profile"]?.Value<string>();
-        string profileSuffix = profile != null ? $" @{profile}" : "";
 
         if (string.IsNullOrEmpty(path))
-            return new JObject { ["error"] = "path is required" };
+            return SnapshotError("path is required", path);
 
         if (!File.Exists(path))
-            return new JObject { ["error"] = $"Snapshot file not found: {path}" };
-
-        if (!confirm)
-            return new JObject
-            {
-                ["status"] = "dry_run",
-                ["message"] = "Set confirm=true to apply the restore",
-                ["snapshot_path"] = path,
-            };
+            return SnapshotError($"snapshot file not found: {path}", path);
 
         JObject snapshot;
         try
@@ -3305,30 +4189,86 @@ public sealed class McpServer
         }
         catch (Exception ex)
         {
-            return new JObject { ["error"] = $"Failed to parse snapshot: {ex.Message}" };
+            return SnapshotError($"snapshot is not valid JSON: {ex.Message}", path);
         }
 
-        var settings = snapshot["settings"] as JObject;
-        if (settings == null)
-            return new JObject { ["error"] = "Snapshot has no settings block" };
+        if (!SnapshotSettings.TryRead(snapshot, out var entries, out string settingsError, out string settingsShape))
+            return SnapshotError(settingsError, path);
 
-        var results = new System.Collections.Generic.List<JObject>();
-        foreach (var kv in settings)
+        if (!confirm)
         {
-            string key = kv.Key;
-            string value = kv.Value?.ToString() ?? "";
-            CommandResult r = _registry.Dispatch($"settings set {key} {value}{profileSuffix} --confirm");
-            results.Add(new JObject { ["key"] = key, ["success"] = r.Success, ["msg"] = r.Message });
+            return new JObject
+            {
+                ["status"] = "dry_run",
+                ["message"] = $"Set confirm=true to apply {entries.Count} setting(s)",
+                ["snapshot_path"] = path,
+                ["settings_format"] = settingsShape,
+                ["settings_total"] = entries.Count,
+                ["settings_applied"] = 0,
+                ["settings_preview"] = new JArray(entries.Take(20).Select(e => (object)new JObject
+                {
+                    ["key"] = e.Key,
+                    ["value"] = e.Value,
+                }).ToArray()),
+                ["preview_truncated"] = entries.Count > 20,
+            };
+        }
+
+        CoreConnection? conn = _manager.Resolve(profile);
+        if (conn == null || !conn.IsConnected)
+        {
+            return new JObject
+            {
+                ["error"] = $"no_connection: not connected to '{profile ?? "the active profile"}'. " +
+                            $"The snapshot is valid and previews {entries.Count} setting(s); connect and retry.",
+                ["code"] = "no_connection",
+                ["settings_total"] = entries.Count,
+                ["settings_applied"] = 0,
+            };
+        }
+
+        // Apply through the same settings API the command layer uses, one key at
+        // a time, so values keep their exact bytes (spaces, empty strings, case)
+        // instead of being re-tokenised through a REPL line.
+        var results = new System.Collections.Generic.List<JObject>();
+        var failedKeys = new List<string>();
+        foreach (var kv in entries)
+        {
+            var updated = new Dictionary<string, string> { { kv.Key, kv.Value } };
+            (bool success, bool coreRestartNeeded, string? updateError) = conn.UpdateProfileSettings(updated);
+
+            string msg = success
+                ? (coreRestartNeeded ? "updated (Core restart needed)" : "updated")
+                : (updateError ?? "update failed");
+            results.Add(new JObject { ["key"] = kv.Key, ["success"] = success, ["msg"] = msg });
+            if (!success) failedKeys.Add(kv.Key);
         }
 
         int ok = results.Count(r => r["success"]?.Value<bool>() == true);
         return new JObject
         {
-            ["status"] = "restored",
+            ["status"] = ok == results.Count ? "restored" : (ok == 0 ? "failed" : "partial"),
             ["settings_applied"] = ok,
             ["settings_total"] = results.Count,
+            ["settings_skipped"] = results.Count - ok,
+            ["failed_keys"] = new JArray(failedKeys.ToArray()),
+            ["settings_format"] = settingsShape,
             ["details"] = new JArray(results.Cast<object>().ToArray()),
         };
+    }
+
+    /// <summary>Stable invalid-snapshot envelope: body text, machine code and message.</summary>
+    private static JObject SnapshotError(string detail, string? path)
+    {
+        var body = new JObject
+        {
+            ["error"] = $"invalid_snapshot: {detail}",
+            ["code"] = "invalid_snapshot",
+            ["message"] = detail,
+        };
+        if (!string.IsNullOrEmpty(path))
+            body["snapshot_path"] = path;
+        return body;
     }
 
     /// <summary>
@@ -3558,7 +4498,7 @@ public sealed class McpServer
         {
             if (Path.IsPathRooted(p)) return p;
             return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                HomePaths.UserProfile,
                 ".mt-snapshots", p);
         }
         string pathA = Resolve(rawA);

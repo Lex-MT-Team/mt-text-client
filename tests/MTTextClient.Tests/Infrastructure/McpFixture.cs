@@ -32,6 +32,7 @@ public sealed class McpFixture : IAsyncLifetime
     private Task? _readerTask;
     private int _nextId = 1;
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pending = new();
+    private string? _isolatedHome;
 
     /// <summary>Catalog returned by tools/list at fixture startup.</summary>
     public IReadOnlyList<JsonElement> Tools { get; private set; } = Array.Empty<JsonElement>();
@@ -51,7 +52,16 @@ public sealed class McpFixture : IAsyncLifetime
 
     public Task InitializeAsync() => SpawnAsync();
 
-    public Task DisposeAsync() => TeardownAsync();
+    public async Task DisposeAsync()
+    {
+        await TeardownAsync().ConfigureAwait(false);
+        if (_isolatedHome != null)
+        {
+            try { Directory.Delete(_isolatedHome, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
 
     /// <summary>
     /// Tear the current MTTextClient --mcp subprocess down and start a fresh one,
@@ -151,6 +161,20 @@ public sealed class McpFixture : IAsyncLifetime
             CreateNoWindow = true,
         };
         psi.Environment["DOTNET_NOLOGO"] = "1";
+        // Without MTC_TESTING_ENV the client gets an empty home directory, so it
+        // loads no profiles. Static tests call every tool with placeholder
+        // arguments; with the developer's own profiles those calls would reach
+        // real cores.
+        if (!EnvFlags.TestingEnv)
+        {
+            _isolatedHome ??= Directory.CreateTempSubdirectory("mtc-test-home-").FullName;
+            psi.Environment["HOME"] = _isolatedHome;
+            psi.Environment["USERPROFILE"] = _isolatedHome;
+            // .NET resolves SpecialFolder.UserProfile through the platform API,
+            // which ignores HOME/USERPROFILE on Windows; every client path goes
+            // through HomePaths so this override covers both platforms.
+            psi.Environment[MTTextClient.Core.HomePaths.OverrideVariable] = _isolatedHome;
+        }
 
         _proc = Process.Start(psi)
             ?? throw new InvalidOperationException("Failed to start MTTextClient --mcp");

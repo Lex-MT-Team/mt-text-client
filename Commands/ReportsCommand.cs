@@ -142,14 +142,16 @@ public sealed class ReportsCommand : ICommand
                 return HandleStore(conn, cleanArgs.GetRange(1, cleanArgs.Count - 1).ToArray());
             }
         }
-        // Parse time range and filters
-        long unixTo = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        long unixFrom = DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds();
+        // Parse time range and filters. The window itself is resolved once, after
+        // the flags are read, from a single clock reading — the same
+        // resolver the export and MCP query paths use, in epoch milliseconds.
+        string period = "24h";
+        string? fromArg = null;
+        string? toArg = null;
 
         string symbolFilter = "";
         string algoFilter = "";
         string sigFilter = "";
-        string rangeLabel = "last 24h";
         bool includeMetrics = false;
 
         // B6: Additional filters
@@ -165,40 +167,17 @@ public sealed class ReportsCommand : ICommand
             switch (a)
             {
                 case "today":
-                    unixFrom = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).ToUnixTimeMilliseconds();
-                    rangeLabel = "today";
-                    break;
                 case "24h":
-                    unixFrom = DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds();
-                    rangeLabel = "last 24h";
-                    break;
                 case "7d":
-                    unixFrom = DateTimeOffset.UtcNow.AddDays(-7).ToUnixTimeMilliseconds();
-                    rangeLabel = "last 7 days";
-                    break;
                 case "30d":
-                    unixFrom = DateTimeOffset.UtcNow.AddDays(-30).ToUnixTimeMilliseconds();
-                    rangeLabel = "last 30 days";
-                    break;
                 case "90d":
-                    unixFrom = DateTimeOffset.UtcNow.AddDays(-90).ToUnixTimeMilliseconds();
-                    rangeLabel = "last 90 days";
+                    period = a!;
                     break;
                 case "--from":
-                    if (i + 1 < cleanArgs.Count && DateTimeOffset.TryParse(cleanArgs[i + 1], out DateTimeOffset fromDt))
-                    {
-                        unixFrom = fromDt.ToUnixTimeMilliseconds();
-                        rangeLabel = $"from {cleanArgs[i + 1]}";
-                        i++;
-                    }
+                    if (i + 1 < cleanArgs.Count) { fromArg = cleanArgs[++i]; }
                     break;
                 case "--to":
-                    if (i + 1 < cleanArgs.Count && DateTimeOffset.TryParse(cleanArgs[i + 1], out DateTimeOffset toDt))
-                    {
-                        unixTo = toDt.ToUnixTimeMilliseconds();
-                        rangeLabel += $" to {cleanArgs[i + 1]}";
-                        i++;
-                    }
+                    if (i + 1 < cleanArgs.Count) { toArg = cleanArgs[++i]; }
                     break;
                 case "--symbol":
                     if (i + 1 < cleanArgs.Count) { symbolFilter = cleanArgs[++i]; }
@@ -236,6 +215,15 @@ public sealed class ReportsCommand : ICommand
         List<OrderSideType>? orderSideTypes = ParseOrderSideFilter(sideFilter);
         TradeModeType tradeModeType = ParseTradeModeType(tradeModeFilter);
 
+        if (!Core.ReportDateRangeResolver.TryResolve(period, fromArg, toArg, DateTime.UtcNow,
+                out Core.ReportDateRange dateRange, out string? dateError))
+        {
+            return CommandResult.Fail(dateError!, "invalid_date");
+        }
+        long unixFrom = dateRange.FromMs;
+        long unixTo = dateRange.ToMs;
+        string rangeLabel = dateRange.Label;
+
         // Compute once: a known core/client build mismatch is relevant both to a
         // silent timeout (a wire-skewed reply can be undecodable, so the callback
         // never fires) and to a successful-but-skewed decode further down.
@@ -252,8 +240,26 @@ public sealed class ReportsCommand : ICommand
         }
 
         List<ReportData>? reports = reportList.reports;
-        if (reports == null || reports.Count == 0)
+
+        // Filter null rows before anything sorts, summarises or exports them: a
+        // core whose wire layout has drifted from the pinned DLL can deserialise
+        // the list with null elements, which would NRE in every downstream loop.
+        // All reports surfaces use this same filter so they agree on the rows
+        // and on the dropped count.
+        List<ReportData> sorted = ReportRows.Readable(reports, out int droppedRows);
+
+        if (sorted.Count == 0)
         {
+            if (reports is { Count: > 0 })
+            {
+                return CommandResult.Fail(
+                    $"⚠ [{conn.Name}] All {reports.Count} report row(s) for {rangeLabel} were unreadable. " +
+                    "The core's wire layout may differ from the pinned client build; re-pin the vendor " +
+                    "assemblies to the connected core before trusting a report.",
+                    "read_failed",
+                    new { Server = conn.Name, Reports = new List<object>(), RowCount = reports.Count, DroppedRows = droppedRows, TimedOut = false, BuildMismatchWarning = buildWarning });
+            }
+
             string? msg = $"[{conn.Name}] No trades found for {rangeLabel}.";
             if (!string.IsNullOrEmpty(symbolFilter))
             {
@@ -275,103 +281,51 @@ public sealed class ReportsCommand : ICommand
                 msg += " (emulated excluded)";
             }
 
-            return CommandResult.Ok(msg);
+            if (buildWarning != null)
+            {
+                msg = $"⚠ {buildWarning}\n" + msg;
+            }
+
+            return CommandResult.Ok(msg, new
+            {
+                Server = conn.Name,
+                Count = 0,
+                TimedOut = false,
+                BuildMismatchWarning = buildWarning,
+            });
         }
 
-        // Sort by close time descending. Filter null rows first: a core whose
-        // wire layout has drifted from the pinned DLL can deserialise the list
-        // with null (or partially-null) elements, which would NRE in the sort
-        // comparer and every downstream loop. Dropping them degrades to a partial
-        // result with a visible note instead of an opaque crash.
-        var sorted = new List<ReportData>(reports.Count);
-        foreach (ReportData r in reports)
-        {
-            if (r != null)
-            {
-                sorted.Add(r);
-            }
-        }
-        int droppedRows = reports.Count - sorted.Count;
+        // Sort by close time descending. Null rows were already filtered by
+        // ReportRows.Readable above, so the comparer and every downstream loop
+        // see only decodable rows.
         sorted.Sort((a, b) => b.reportTime.CompareTo(a.reportTime));
 
-        // Summary statistics
-        double totalPnlUsdt = 0;
-        foreach (ReportData r in sorted)
-        {
-            totalPnlUsdt += r.totalUSDT;
-        }
-
-        double grossPnlUsdt = 0;
-        foreach (ReportData r in sorted)
-        {
-            grossPnlUsdt += r.profitUSDT;
-        }
-
-        double totalFees = 0;
-        foreach (ReportData r in sorted)
-        {
-            totalFees += r.commissionUSDT;
-        }
-
-        int wins = 0;
-        foreach (ReportData r in sorted)
-        {
-            if (r.totalUSDT > 0)
-            {
-                wins++;
-            }
-        }
-
-        int losses = 0;
-        foreach (ReportData r in sorted)
-        {
-            if (r.totalUSDT < 0)
-            {
-                losses++;
-            }
-        }
-
-        int breakeven = 0;
-        foreach (ReportData r in sorted)
-        {
-            if (r.totalUSDT == 0)
-            {
-                breakeven++;
-            }
-        }
-
-        double winRate = sorted.Count > 0 ? (double)wins / sorted.Count * 100 : 0;
-        double avgPnl = sorted.Count > 0 ? totalPnlUsdt / sorted.Count : 0;
-        double bestTrade = 0;
-        if (sorted.Count > 0) { bestTrade = sorted[0].totalUSDT; foreach (ReportData r in sorted)
-            {
-                if (r.totalUSDT > bestTrade)
-                {
-                    bestTrade = r.totalUSDT;
-                }
-            }
-        }
-        double worstTrade = 0;
-        if (sorted.Count > 0) { worstTrade = sorted[0].totalUSDT; foreach (ReportData r in sorted)
-            {
-                if (r.totalUSDT < worstTrade)
-                {
-                    worstTrade = r.totalUSDT;
-                }
-            }
-        }
-        double totalVolume = 0;
-        foreach (ReportData r in sorted)
-        {
-            totalVolume += r.executedQtyUSDT;
-        }
-
-        double avgOrderSize = sorted.Count > 0 ? totalVolume / sorted.Count : 0;
+        // Summary statistics. Funding rows are ledger entries, not trades:
+        // their amount lands in net P&L once and they never enter the trade count,
+        // the win/loss buckets, the win-rate denominator or the trade averages.
+        ReportSummary summary = ReportSummaryCalculator.FromReports(sorted);
+        double totalPnlUsdt = summary.NetPnlUsdt;
+        double grossPnlUsdt = summary.GrossPnlUsdt;
+        double totalFees = summary.FeesUsdt;
+        int wins = summary.Wins;
+        int losses = summary.Losses;
+        int breakeven = summary.Breakeven;
+        double winRate = summary.WinRate;
+        double avgPnl = summary.AvgPnlUsdt;
+        double bestTrade = summary.BestTradeUsdt;
+        double worstTrade = summary.WorstTradeUsdt;
+        double totalVolume = summary.VolumeUsdt;
+        double avgOrderSize = summary.AvgOrderUsdt;
 
         // Group by algo signature
         var algoGroups = new Dictionary<string, (int Trades, double PnL, int Wins)>();
         foreach (ReportData r in sorted)
         {
+            if (ReportSummaryCalculator.IsFunding(r))
+            {
+                continue;
+            }
+
             string key = string.IsNullOrEmpty(r.orderInfo.signature) || r.orderInfo.signature == "00"
                 ? "Manual"
                 : r.orderInfo.signature;
@@ -715,8 +669,10 @@ public sealed class ReportsCommand : ICommand
     /// query and export paths so the shape (Reports:[] / TimedOut:true) and the
     /// guidance stay consistent. A null reply is a timeout, not proof of an empty
     /// table: a core/client build skew can leave the ReportList reply undecodable
-    /// so the callback never fires. Surface a detected build mismatch and name
-    /// both plausible causes rather than asserting the empty-table hypothesis.
+    /// so the callback never fires. The command fails with read_failed so callers
+    /// cannot mistake the timeout for an empty result, and it surfaces a detected
+    /// build mismatch and names both plausible causes rather than asserting the
+    /// empty-table hypothesis.
     /// </summary>
     private static CommandResult TimedOutResult(CoreConnection conn, string? buildWarning)
     {
@@ -733,8 +689,9 @@ public sealed class ReportsCommand : ICommand
             "table is empty or uninitialised. Fall back to: mt_reports_dates (available dates), " +
             "mt_account_executions (live fill stream), or mt_marketdata_trades (symbol trade history).");
 
-        return CommandResult.Ok(
+        return CommandResult.Fail(
             note.ToString(),
+            "read_failed",
             new { Server = conn.Name, Reports = new List<object>(), TimedOut = true, BuildMismatchWarning = buildWarning });
     }
 
@@ -884,12 +841,18 @@ public sealed class ReportsCommand : ICommand
             out string algoFilter, out string sigFilter, out bool excludeEmulated,
             out string? closedByFilter, out string? marketTypeFilter,
             out string? sideFilter, out string? tradeModeFilter,
-            out string rangeLabel, out string? filePath);
+            out string rangeLabel, out string? filePath, out string? dateError);
+        if (dateError != null)
+        {
+            return CommandResult.Fail(dateError, "invalid_date");
+        }
 
         List<ReportClosedByType>? closedByList = ParseClosedByFilter(closedByFilter);
         List<MarketType>? marketTypes = ParseMarketTypeFilter(marketTypeFilter);
         List<OrderSideType>? orderSideTypes = ParseOrderSideFilter(sideFilter);
         TradeModeType tradeModeType = ParseTradeModeType(tradeModeFilter);
+
+        string? buildWarning = conn.CoreStatusStore.BuildMismatchWarning();
 
         ReportListData? reportList = conn.RequestReports(
             unixFrom, unixTo, symbolFilter, algoFilter, sigFilter,
@@ -897,21 +860,68 @@ public sealed class ReportsCommand : ICommand
 
         if (reportList == null)
         {
-            return TimedOutResult(conn, conn.CoreStatusStore.BuildMismatchWarning());
+            return TimedOutResult(conn, buildWarning);
         }
 
         List<ReportData>? reports = reportList.reports;
-        if (reports == null || reports.Count == 0)
+        ReportRowsOutcome outcome = ReportRows.Classify(reports, out List<ReportData> readable, out int droppedRows);
+        if (outcome == ReportRowsOutcome.AllUnreadable)
         {
-            return CommandResult.Fail($"[{conn.Name}] No trades found for {rangeLabel}.");
+            string failure = $"[{conn.Name}] All {reports!.Count} report row(s) for {rangeLabel} were unreadable.";
+            if (buildWarning != null)
+            {
+                failure = $"⚠ {buildWarning}\n" + failure;
+            }
+
+            return CommandResult.Fail(failure, "read_failed", new
+            {
+                Server = conn.Name,
+                RowCount = reports.Count,
+                DroppedRows = droppedRows,
+                BuildMismatchWarning = buildWarning,
+            });
         }
 
-        string csv = ReportCsvExporter.GenerateCsv(reports, conn.Name);
+        if (outcome == ReportRowsOutcome.Empty)
+        {
+            string empty = $"[{conn.Name}] No trades found for {rangeLabel}; nothing exported.";
+            if (buildWarning != null)
+            {
+                empty = $"⚠ {buildWarning}\n" + empty;
+            }
+
+            return CommandResult.Ok(empty, new
+            {
+                Server = conn.Name,
+                TradeCount = 0,
+                DroppedRows = 0,
+                BuildMismatchWarning = buildWarning,
+            });
+        }
+
+        string csv = ReportCsvExporter.GenerateCsv(readable, conn.Name);
         string outputPath = ReportCsvExporter.WriteToFile(csv, filePath);
 
-        return CommandResult.Ok(
-            $"[{conn.Name}] Exported {reports.Count} trades to: {outputPath}",
-            new { Server = conn.Name, TradeCount = reports.Count, FilePath = outputPath, Period = rangeLabel });
+        string success = $"[{conn.Name}] Exported {readable.Count} trades to: {outputPath}";
+        if (droppedRows > 0)
+        {
+            success += $" ({droppedRows} unreadable row(s) dropped)";
+        }
+
+        if (buildWarning != null)
+        {
+            success = $"⚠ {buildWarning}\n" + success;
+        }
+
+        return CommandResult.Ok(success, new
+        {
+            Server = conn.Name,
+            TradeCount = readable.Count,
+            DroppedRows = droppedRows,
+            BuildMismatchWarning = buildWarning,
+            FilePath = outputPath,
+            Period = rangeLabel,
+        });
     }
 
     private CommandResult HandleFleetExport(string[] args)
@@ -920,7 +930,11 @@ public sealed class ReportsCommand : ICommand
             out string algoFilter, out string sigFilter, out bool excludeEmulated,
             out string? closedByFilter, out string? marketTypeFilter,
             out string? sideFilter, out string? tradeModeFilter,
-            out string rangeLabel, out string? filePath);
+            out string rangeLabel, out string? filePath, out string? dateError);
+        if (dateError != null)
+        {
+            return CommandResult.Fail(dateError, "invalid_date");
+        }
 
         List<ReportClosedByType>? closedByList = ParseClosedByFilter(closedByFilter);
         List<MarketType>? marketTypes = ParseMarketTypeFilter(marketTypeFilter);
@@ -929,7 +943,11 @@ public sealed class ReportsCommand : ICommand
 
         IReadOnlyList<CoreConnection> connections = _manager.GetAll();
         var reportsByServer = new System.Collections.Concurrent.ConcurrentDictionary<string, List<ReportData>>();
-        var errors = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var droppedByServer = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+        var warningByServer = new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
+        var emptyServers = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var unreadableServers = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var failedServers = new System.Collections.Concurrent.ConcurrentBag<string>();
 
         // Parallelise the per-server RequestReports calls. Each call is
         // already capped at 5s in CoreConnection; sequential iteration would
@@ -948,19 +966,83 @@ public sealed class ReportsCommand : ICommand
             ReportListData? reportList = c.RequestReports(
                 unixFrom, unixTo, symbolFilter, algoFilter, sigFilter,
                 false, excludeEmulated, closedByList, marketTypes, orderSideTypes, tradeModeType);
-            if (reportList?.reports != null && reportList.reports.Count > 0)
+            string? warning = c.CoreStatusStore.BuildMismatchWarning();
+            if (warning != null)
             {
-                reportsByServer[c.Name] = reportList.reports;
+                warningByServer[c.Name] = warning;
+            }
+
+            if (reportList == null)
+            {
+                failedServers.Add(c.Name);
+                return;
+            }
+
+            ReportRowsOutcome outcome = ReportRows.Classify(reportList.reports, out List<ReportData> rows, out int dropped);
+            if (dropped > 0)
+            {
+                droppedByServer[c.Name] = dropped;
+            }
+
+            if (outcome == ReportRowsOutcome.Readable)
+            {
+                reportsByServer[c.Name] = rows;
+            }
+            else if (outcome == ReportRowsOutcome.Empty)
+            {
+                emptyServers.Add(c.Name);
             }
             else
             {
-                errors.Add(c.Name);
+                unreadableServers.Add(c.Name);
             }
         });
 
         if (reportsByServer.Count == 0)
         {
-            return CommandResult.Fail("No trades found from any connected server.");
+            string noRows = $"Timed out: {failedServers.Count}; all rows unreadable: {unreadableServers.Count}; " +
+                            $"empty: {emptyServers.Count}.";
+            var warnings = new List<string>();
+            foreach (KeyValuePair<string, string> kvp in warningByServer)
+            {
+                warnings.Add($"⚠ {kvp.Key}: {kvp.Value}");
+            }
+
+            if (warnings.Count > 0)
+            {
+                noRows = string.Join("\n", warnings) + "\n" + noRows;
+            }
+
+            if (failedServers.Count > 0 || unreadableServers.Count > 0)
+            {
+                int unreadableDropped = 0;
+                foreach (KeyValuePair<string, int> kvp in droppedByServer)
+                {
+                    unreadableDropped += kvp.Value;
+                }
+
+                return CommandResult.Fail(
+                    "No readable trades from any connected server. " + noRows,
+                    "read_failed",
+                    new
+                    {
+                        DroppedRows = unreadableDropped,
+                        BuildMismatchWarnings = warningByServer,
+                        EmptyServers = new List<string>(emptyServers).ToArray(),
+                        UnreadableServers = new List<string>(unreadableServers).ToArray(),
+                        FailedServers = new List<string>(failedServers).ToArray(),
+                    });
+            }
+
+            return CommandResult.Ok(
+                "No trades found from any connected server. " + noRows,
+                new
+                {
+                    Servers = 0,
+                    TotalTrades = 0,
+                    BuildMismatchWarnings = warningByServer,
+                    EmptyServers = new List<string>(emptyServers).ToArray(),
+                });
         }
 
         var mergedReports = new Dictionary<string, List<ReportData>>(reportsByServer);
@@ -980,13 +1062,47 @@ public sealed class ReportsCommand : ICommand
             summary.AppendLine($"  {kvp.Key}: {kvp.Value.Count} trades");
         }
 
-        if (errors.Count > 0)
+        int totalDropped = 0;
+        foreach (KeyValuePair<string, int> kvp in droppedByServer)
         {
-            summary.AppendLine($"  Skipped ({errors.Count}): {string.Join(", ", errors)}");
+            totalDropped += kvp.Value;
+        }
+
+        if (totalDropped > 0)
+        {
+            summary.AppendLine($"  Dropped unreadable rows: {totalDropped}");
+            foreach (KeyValuePair<string, int> kvp in droppedByServer)
+            {
+                summary.AppendLine($"    {kvp.Key}: {kvp.Value}");
+            }
+        }
+
+        foreach (KeyValuePair<string, string> kvp in warningByServer)
+        {
+            summary.AppendLine($"  ⚠ {kvp.Key}: {kvp.Value}");
+        }
+
+        if (emptyServers.Count > 0)
+        {
+            summary.AppendLine($"  Empty ({emptyServers.Count}): {string.Join(", ", emptyServers)}");
+        }
+
+        if (unreadableServers.Count > 0)
+        {
+            summary.AppendLine($"  Unreadable ({unreadableServers.Count}): {string.Join(", ", unreadableServers)}");
+        }
+
+        if (failedServers.Count > 0)
+        {
+            summary.AppendLine($"  Timed out ({failedServers.Count}): {string.Join(", ", failedServers)}");
         }
 
         return CommandResult.Ok(summary.ToString(),
             new { Servers = reportsByServer.Count, TotalTrades = totalTrades,
+                  DroppedRows = totalDropped, BuildMismatchWarnings = warningByServer,
+                  EmptyServers = new List<string>(emptyServers).ToArray(),
+                  UnreadableServers = new List<string>(unreadableServers).ToArray(),
+                  FailedServers = new List<string>(failedServers).ToArray(),
                   FilePath = outputPath, Period = rangeLabel });
     }
 
@@ -1004,7 +1120,11 @@ public sealed class ReportsCommand : ICommand
             out string algoFilter, out string sigFilter, out bool excludeEmulated,
             out string? closedByFilter, out string? marketTypeFilter,
             out string? sideFilter, out string? tradeModeFilter,
-            out string rangeLabel, out string? _);
+            out string rangeLabel, out string? _, out string? dateError);
+        if (dateError != null)
+        {
+            return CommandResult.Fail(dateError, "invalid_date");
+        }
 
         List<ReportClosedByType>? closedByList = ParseClosedByFilter(closedByFilter);
         List<MarketType>? marketTypes = ParseMarketTypeFilter(marketTypeFilter);
@@ -1015,17 +1135,65 @@ public sealed class ReportsCommand : ICommand
             unixFrom, unixTo, symbolFilter, algoFilter, sigFilter,
             false, excludeEmulated, closedByList, marketTypes, orderSideTypes, tradeModeType);
 
-        if (reportList?.reports == null || reportList.reports.Count == 0)
+        string? buildWarning = conn.CoreStatusStore.BuildMismatchWarning();
+        if (reportList == null)
         {
-            return CommandResult.Fail($"[{conn.Name}] No trades found for {rangeLabel}.");
+            return TimedOutResult(conn, buildWarning);
+        }
+
+        ReportRowsOutcome outcome = ReportRows.Classify(reportList.reports, out List<ReportData> readable, out int droppedRows);
+        if (outcome == ReportRowsOutcome.AllUnreadable)
+        {
+            string failure = $"[{conn.Name}] All {reportList!.reports!.Count} report row(s) for {rangeLabel} were unreadable.";
+            if (buildWarning != null)
+            {
+                failure = $"⚠ {buildWarning}\n" + failure;
+            }
+
+            return CommandResult.Fail(failure, "read_failed", new
+            {
+                Server = conn.Name,
+                DroppedRows = droppedRows,
+                BuildMismatchWarning = buildWarning,
+            });
+        }
+
+        if (outcome == ReportRowsOutcome.Empty)
+        {
+            string empty = $"[{conn.Name}] No trades found for {rangeLabel}; nothing stored.";
+            if (buildWarning != null)
+            {
+                empty = $"⚠ {buildWarning}\n" + empty;
+            }
+
+            return CommandResult.Ok(empty, new
+            {
+                Name = storeName,
+                Server = conn.Name,
+                TradeCount = 0,
+                DroppedRows = 0,
+                BuildMismatchWarning = buildWarning,
+            });
         }
 
         string filterDesc = BuildFilterDescription(rangeLabel, symbolFilter, algoFilter, sigFilter);
-        _reportStore.Save(storeName, conn.Name, reportList.reports, unixFrom, unixTo, filterDesc);
+        string provenance = $"dropped={droppedRows}; build_warning={buildWarning ?? "none"}";
+        _reportStore.Save(storeName, conn.Name, readable, unixFrom, unixTo, filterDesc, provenance);
+
+        string message = $"Stored '{storeName}': {readable.Count} trades from [{conn.Name}] ({rangeLabel})";
+        if (droppedRows > 0)
+        {
+            message += $" ({droppedRows} unreadable row(s) dropped)";
+        }
+
+        if (buildWarning != null)
+        {
+            message = $"⚠ {buildWarning}\n" + message;
+        }
 
         return CommandResult.Ok(
-            $"Stored '{storeName}': {reportList.reports.Count} trades from [{conn.Name}] ({rangeLabel})",
-            new { Name = storeName, Server = conn.Name, TradeCount = reportList.reports.Count, Period = rangeLabel });
+            message,
+            new { Name = storeName, Server = conn.Name, TradeCount = readable.Count, DroppedRows = droppedRows, BuildMismatchWarning = buildWarning, Provenance = provenance, Period = rangeLabel });
     }
 
     private CommandResult HandleFleetStore(string[] args)
@@ -1054,7 +1222,11 @@ public sealed class ReportsCommand : ICommand
             out string algoFilter, out string sigFilter, out bool excludeEmulated,
             out string? closedByFilter, out string? marketTypeFilter,
             out string? sideFilter, out string? tradeModeFilter,
-            out string rangeLabel, out string? _);
+            out string rangeLabel, out string? _, out string? dateError);
+        if (dateError != null)
+        {
+            return CommandResult.Fail(dateError, "invalid_date");
+        }
 
         List<ReportClosedByType>? closedByList = ParseClosedByFilter(closedByFilter);
         List<MarketType>? marketTypes = ParseMarketTypeFilter(marketTypeFilter);
@@ -1064,6 +1236,11 @@ public sealed class ReportsCommand : ICommand
         IReadOnlyList<CoreConnection> connections = _manager.GetAll();
         Dictionary<string, List<ReportData>> reportsByServer =
             new Dictionary<string, List<ReportData>>();
+        Dictionary<string, int> droppedByServer = new Dictionary<string, int>();
+        Dictionary<string, string> warningByServer = new Dictionary<string, string>();
+        List<string> emptyServers = new List<string>();
+        List<string> unreadableServers = new List<string>();
+        List<string> failedServers = new List<string>();
 
         foreach (CoreConnection c in connections)
         {
@@ -1075,20 +1252,111 @@ public sealed class ReportsCommand : ICommand
             ReportListData? reportList = c.RequestReports(
                 unixFrom, unixTo, symbolFilter, algoFilter, sigFilter,
                 false, excludeEmulated, closedByList, marketTypes, orderSideTypes, tradeModeType);
-
-            if (reportList?.reports != null && reportList.reports.Count > 0)
+            string? warning = c.CoreStatusStore.BuildMismatchWarning();
+            if (warning != null)
             {
-                reportsByServer[c.Name] = reportList.reports;
+                warningByServer[c.Name] = warning;
+            }
+
+            if (reportList == null)
+            {
+                failedServers.Add(c.Name);
+                continue;
+            }
+
+            ReportRowsOutcome outcome = ReportRows.Classify(reportList.reports, out List<ReportData> rows, out int dropped);
+            if (dropped > 0)
+            {
+                droppedByServer[c.Name] = dropped;
+            }
+
+            if (outcome == ReportRowsOutcome.Readable)
+            {
+                reportsByServer[c.Name] = rows;
+            }
+            else if (outcome == ReportRowsOutcome.Empty)
+            {
+                emptyServers.Add(c.Name);
+            }
+            else
+            {
+                unreadableServers.Add(c.Name);
             }
         }
 
         if (reportsByServer.Count == 0)
         {
-            return CommandResult.Fail("No trades found from any connected server.");
+            string noRows = $"Timed out: {failedServers.Count}; all rows unreadable: {unreadableServers.Count}; " +
+                            $"empty: {emptyServers.Count}.";
+            var warnings = new List<string>();
+            foreach (KeyValuePair<string, string> kvp in warningByServer)
+            {
+                warnings.Add($"⚠ {kvp.Key}: {kvp.Value}");
+            }
+
+            if (warnings.Count > 0)
+            {
+                noRows = string.Join("\n", warnings) + "\n" + noRows;
+            }
+
+            if (failedServers.Count > 0 || unreadableServers.Count > 0)
+            {
+                int unreadableDropped = 0;
+                foreach (KeyValuePair<string, int> kvp in droppedByServer)
+                {
+                    unreadableDropped += kvp.Value;
+                }
+
+                return CommandResult.Fail(
+                    "No readable trades from any connected server; nothing stored. " + noRows,
+                    "read_failed",
+                    new
+                    {
+                        DroppedRows = unreadableDropped,
+                        BuildMismatchWarnings = warningByServer,
+                        EmptyServers = new List<string>(emptyServers).ToArray(),
+                        UnreadableServers = new List<string>(unreadableServers).ToArray(),
+                        FailedServers = new List<string>(failedServers).ToArray(),
+                    });
+            }
+
+            return CommandResult.Ok(
+                "No trades found from any connected server; nothing stored. " + noRows,
+                new
+                {
+                    Name = storeName,
+                    Servers = 0,
+                    TotalTrades = 0,
+                    BuildMismatchWarnings = warningByServer,
+                    EmptyServers = new List<string>(emptyServers).ToArray(),
+                });
         }
 
         string filterDesc = BuildFilterDescription(rangeLabel, symbolFilter, algoFilter, sigFilter);
-        _reportStore.SaveMerged(storeName, reportsByServer, unixFrom, unixTo, filterDesc);
+        int totalDropped = 0;
+        foreach (KeyValuePair<string, int> kvp in droppedByServer)
+        {
+            totalDropped += kvp.Value;
+        }
+
+        string provenance;
+        if (warningByServer.Count == 0)
+        {
+            provenance = $"dropped={totalDropped}; build_warnings=none";
+        }
+        else
+        {
+            var warningParts = new List<string>();
+            foreach (KeyValuePair<string, string> kvp in warningByServer)
+            {
+                warningParts.Add($"{kvp.Key}: {kvp.Value}");
+            }
+
+            provenance = $"dropped={totalDropped}; build_warnings={string.Join(" | ", warningParts)}";
+        }
+
+        provenance += $"; empty={emptyServers.Count}; unreadable={unreadableServers.Count}; timed_out={failedServers.Count}";
+        _reportStore.SaveMerged(storeName, reportsByServer, unixFrom, unixTo, filterDesc, provenance);
 
         int totalTrades = 0;
         foreach (KeyValuePair<string, List<ReportData>> kvp in reportsByServer)
@@ -1096,9 +1364,30 @@ public sealed class ReportsCommand : ICommand
             totalTrades += kvp.Value.Count;
         }
 
+        string fleetMessage = $"Stored '{storeName}': {totalTrades} trades from {reportsByServer.Count} servers ({rangeLabel})";
+        if (totalDropped > 0)
+        {
+            fleetMessage += $" ({totalDropped} unreadable row(s) dropped)";
+        }
+
+        if (warningByServer.Count > 0)
+        {
+            fleetMessage += $" (⚠ {warningByServer.Count} build warning(s))";
+        }
+
+        if (failedServers.Count > 0 || unreadableServers.Count > 0 || emptyServers.Count > 0)
+        {
+            fleetMessage += $" ({failedServers.Count} timed out, {unreadableServers.Count} unreadable, {emptyServers.Count} empty)";
+        }
+
         return CommandResult.Ok(
-            $"Stored '{storeName}': {totalTrades} trades from {reportsByServer.Count} servers ({rangeLabel})",
-            new { Name = storeName, Servers = reportsByServer.Count, TotalTrades = totalTrades, Period = rangeLabel });
+            fleetMessage,
+            new { Name = storeName, Servers = reportsByServer.Count, TotalTrades = totalTrades,
+                  DroppedRows = totalDropped, BuildMismatchWarnings = warningByServer,
+                  EmptyServers = new List<string>(emptyServers).ToArray(),
+                  UnreadableServers = new List<string>(unreadableServers).ToArray(),
+                  FailedServers = new List<string>(failedServers).ToArray(),
+                  Provenance = provenance, Period = rangeLabel });
     }
 
     private CommandResult HandleStored()
@@ -1180,8 +1469,9 @@ public sealed class ReportsCommand : ICommand
         }
 
         return CommandResult.Ok(display,
-            new { set.Name, set.ServerName, set.TradeCount, set.TotalPnlUSDT,
-                  set.TotalFeesUSDT, set.TotalVolumeUSDT, set.Wins, set.Losses, set.WinRate });
+            new { set.Name, set.ServerName, set.TradeCount, set.FundingRows, set.TotalPnlUSDT,
+                  set.FundingUSDT, set.TotalFeesUSDT, set.TotalVolumeUSDT, set.Wins, set.Losses,
+                  set.WinRate });
     }
 
     private CommandResult HandleDelete(string name)
@@ -1200,14 +1490,19 @@ public sealed class ReportsCommand : ICommand
         out bool excludeEmulated,
         out string? closedByFilter, out string? marketTypeFilter,
         out string? sideFilter, out string? tradeModeFilter,
-        out string rangeLabel, out string? filePath)
+        out string rangeLabel, out string? filePath, out string? dateError)
     {
-        unixTo = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        unixFrom = DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds();
+        // One resolver, one clock reading; milliseconds at the Core boundary.
+        string period = "24h";
+        string? fromArg = null;
+        string? toArg = null;
+        dateError = null;
+        unixFrom = 0;
+        unixTo = 0;
         symbolFilter = "";
         algoFilter = "";
         sigFilter = "";
-        rangeLabel = "last 24h";
+        rangeLabel = "";
         excludeEmulated = false;
         closedByFilter = null;
         marketTypeFilter = null;
@@ -1221,40 +1516,17 @@ public sealed class ReportsCommand : ICommand
             switch (a)
             {
                 case "today":
-                    unixFrom = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).ToUnixTimeMilliseconds();
-                    rangeLabel = "today";
-                    break;
                 case "24h":
-                    unixFrom = DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds();
-                    rangeLabel = "last 24h";
-                    break;
                 case "7d":
-                    unixFrom = DateTimeOffset.UtcNow.AddDays(-7).ToUnixTimeMilliseconds();
-                    rangeLabel = "last 7 days";
-                    break;
                 case "30d":
-                    unixFrom = DateTimeOffset.UtcNow.AddDays(-30).ToUnixTimeMilliseconds();
-                    rangeLabel = "last 30 days";
-                    break;
                 case "90d":
-                    unixFrom = DateTimeOffset.UtcNow.AddDays(-90).ToUnixTimeMilliseconds();
-                    rangeLabel = "last 90 days";
+                    period = a;
                     break;
                 case "--from":
-                    if (i + 1 < args.Length && DateTimeOffset.TryParse(args[i + 1], out DateTimeOffset fromDt))
-                    {
-                        unixFrom = fromDt.ToUnixTimeMilliseconds();
-                        rangeLabel = $"from {args[i + 1]}";
-                        i++;
-                    }
+                    if (i + 1 < args.Length) { fromArg = args[++i]; }
                     break;
                 case "--to":
-                    if (i + 1 < args.Length && DateTimeOffset.TryParse(args[i + 1], out DateTimeOffset toDt))
-                    {
-                        unixTo = toDt.ToUnixTimeMilliseconds();
-                        rangeLabel += $" to {args[i + 1]}";
-                        i++;
-                    }
+                    if (i + 1 < args.Length) { toArg = args[++i]; }
                     break;
                 case "--symbol":
                     if (i + 1 < args.Length) { symbolFilter = args[++i]; }
@@ -1288,6 +1560,21 @@ public sealed class ReportsCommand : ICommand
                     break;
             }
         }
+
+        if (!Core.ReportDateRangeResolver.TryResolve(period, fromArg, toArg, DateTime.UtcNow,
+                out Core.ReportDateRange range, out dateError))
+        {
+            // Keep the caller's declared window usable; the error is reported by
+            // the caller before any request goes to Core.
+            unixFrom = range.FromMs;
+            unixTo = range.ToMs;
+            rangeLabel = period;
+            return;
+        }
+
+        unixFrom = range.FromMs;
+        unixTo = range.ToMs;
+        rangeLabel = range.Label;
     }
 
     private static string BuildFilterDescription(string rangeLabel, string symbolFilter,

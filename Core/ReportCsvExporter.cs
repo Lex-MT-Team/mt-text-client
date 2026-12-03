@@ -75,7 +75,7 @@ public static class ReportCsvExporter
         {
             string timestamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
             filePath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                HomePaths.UserProfile,
                 "mt-reports",
                 $"reports_{timestamp}.csv");
         }

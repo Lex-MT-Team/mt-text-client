@@ -125,6 +125,6 @@ public sealed class TriggersCommand : ICommand
         }
 
         string result = conn.SendTriggerRequest(actionType, dataJson);
-        return CommandResult.Ok(result);
+        return VendorReply.ToResult($"[{conn.Name}] triggers {actionType}", result);
     }
 }

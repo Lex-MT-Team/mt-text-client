@@ -69,6 +69,6 @@ public sealed class DustCommand : ICommand
         }
 
         string result = conn.ConvertDust();
-        return CommandResult.Ok(result);
+        return VendorReply.ToResult($"[{conn.Name}] dust convert", result);
     }
 }

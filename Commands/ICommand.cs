@@ -10,11 +10,18 @@ public sealed class CommandResult
     public string Message { get; init; } = string.Empty;
     public object? Data { get; init; }
 
+    /// <summary>
+    /// Optional stable domain error code (<c>invalid_order_type</c>,
+    /// <c>invalid_snapshot</c>, …). Null for legacy failures that never
+    /// declared one, so existing callers see no change.
+    /// </summary>
+    public string? Code { get; init; }
+
     public static CommandResult Ok(string message, object? data = null) =>
         new() { Success = true, Message = message, Data = data };
 
-    public static CommandResult Fail(string message) =>
-        new() { Success = false, Message = message };
+    public static CommandResult Fail(string message, string? code = null, object? data = null) =>
+        new() { Success = false, Message = message, Code = code, Data = data };
 }
 
 /// <summary>
