@@ -34,10 +34,10 @@ public sealed record AlgoPrerequisite(
     {
         if (algo == null) throw new ArgumentNullException(nameof(algo));
 
-        bool symbolResolved = !string.IsNullOrWhiteSpace(algo.symbol);
-        int marketValue = (int)algo.marketType;
-        bool marketResolved = marketValue != 0 &&
-                              !string.Equals(algo.marketType.ToString(), "UNKNOWN", StringComparison.OrdinalIgnoreCase);
+        // Row first, then the algo's own config (MTCore leaves SA rows blank).
+        AlgoSymbolMarket resolved = AlgoSymbolMarket.Resolve(algo);
+        bool symbolResolved = resolved.SymbolResolved;
+        bool marketResolved = resolved.MarketResolved;
 
         // Keyed on signature, not groupType: a single VA/AV/BA shares its
         // group's groupType and must still pass the symbol+market check.
@@ -60,7 +60,7 @@ public sealed record AlgoPrerequisite(
 
         bool ready = blockers.Count == 0;
         string detail = ready
-            ? $"prerequisites met: symbol={algo.symbol}, market={algo.marketType}"
+            ? $"prerequisites met: symbol={resolved.Symbol}, market={resolved.MarketName(algo)}"
             : $"prerequisites NOT met: {string.Join(", ", blockers)}";
 
         return new AlgoPrerequisite(algo.id, algo.name, symbolResolved, marketResolved, scannerGroup,

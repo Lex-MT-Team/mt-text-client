@@ -2748,10 +2748,17 @@ public sealed class AlgosCommand : ICommand
         if (algo == null)
             return CommandResult.Fail($"[{server}] Algorithm {id} not found after operation.");
 
-        string marketStr   = algo.marketType.ToString();
-        bool   symEmpty    = string.IsNullOrWhiteSpace(algo.symbol);
-        bool   mktUnknown  = string.Equals(marketStr, "UNKNOWN", StringComparison.OrdinalIgnoreCase)
-                          || (int)algo.marketType == 0;
+        // MTCore leaves the row's symbol/marketType unset for shot algos (SA, and
+        // others) even while they run — the configured values live in argsJson.
+        // AlgoSymbolMarket falls back to the config before we call it a silent init
+        // failure; an algo whose config is ALSO missing them is still flagged.
+        AlgoSymbolMarket resolved = AlgoSymbolMarket.Resolve(algo);
+        string symbol        = resolved.Symbol;
+        string marketStr     = resolved.MarketName(algo);
+        bool   symEmpty      = !resolved.SymbolResolved;
+        bool   mktUnknown    = !resolved.MarketResolved;
+        bool   symFromConfig = resolved.SymbolFromConfig;
+        bool   mktFromConfig = resolved.MarketFromConfig;
         bool   isTradingAlgo = algo.isTradingAlgo;
 
         // Group signatures (SG/VG/AG/BG/DG, legacy DSG) are market scanners. The parent
@@ -2777,8 +2784,8 @@ public sealed class AlgosCommand : ICommand
         var evidence = new List<string>();
         if (algo.isRunning)                      evidence.Add("isRunning=true");
         if (algo.isProcessing)                   evidence.Add("isProcessing=true");
-        if (!symEmpty)                           evidence.Add($"symbol={algo.symbol}");
-        if (!mktUnknown && !symEmpty)            evidence.Add($"market={marketStr}");
+        if (!symEmpty)                           evidence.Add(symFromConfig ? $"symbol={symbol} (from config)" : $"symbol={symbol}");
+        if (!mktUnknown && !symEmpty)            evidence.Add(mktFromConfig ? $"market={marketStr} (from config)" : $"market={marketStr}");
         if (algo.isRunning && isShotGroup && (symEmpty || mktUnknown))
                                                   evidence.Add($"{algo.signature} scanner: parent row may stay symbol/market unresolved while running");
         if (bug13Detected)                       evidence.Add("WARN: isRunning=true but symbol/market unresolved — silent init failure pattern");
@@ -2787,8 +2794,8 @@ public sealed class AlgosCommand : ICommand
         string msg = $"[{server}] Algo {id} ({algo.name}) — {status} (waited {waitedSecs}s). {startMsg}";
 
         return (bug13Detected || !algo.isRunning)
-            ? new CommandResult { Success = false, Message = msg, Data = new { server, id, name = algo.name, verified, status, isRunning = algo.isRunning, bug13Detected, symbol = algo.symbol ?? "", market = marketStr, waitedSecs, evidence } }
-            : CommandResult.Ok(msg, new { server, id, name = algo.name, verified, status, isRunning = algo.isRunning, bug13Detected, symbol = algo.symbol ?? "", market = marketStr, waitedSecs, evidence });
+            ? new CommandResult { Success = false, Message = msg, Data = new { server, id, name = algo.name, verified, status, isRunning = algo.isRunning, bug13Detected, symbol, market = marketStr, waitedSecs, evidence } }
+            : CommandResult.Ok(msg, new { server, id, name = algo.name, verified, status, isRunning = algo.isRunning, bug13Detected, symbol, market = marketStr, waitedSecs, evidence });
     }
 
     #endregion
