@@ -1722,8 +1722,89 @@ public sealed class OrdersCommand : ICommand
             }
         }
 
-        string result = conn.JoinOrder(marketType, clientOrderId);
-        return VendorReply.ToResult($"[{conn.Name}] Join order {clientOrderId}", result);
+        return SendWithTpslReadBack(conn, clientOrderId, $"[{conn.Name}] Join order {clientOrderId}", "JOIN",
+            () => conn.JoinOrder(marketType, clientOrderId), TpslSplitJoinReadBack.JoinApplied);
+    }
+
+    /// <summary>
+    /// Send a split/join and judge it by the TPSL book, not the reply text: live, the
+    /// core applies a split while replying "could not find tpsl" and applies a join
+    /// with an empty reply (see <see cref="TpslSplitJoinReadBack"/>). The book is read
+    /// for the order's symbol before and after the send. When the order or the book
+    /// can't be read first, the reply-based result is kept (no proof either way).
+    /// </summary>
+    private static CommandResult SendWithTpslReadBack(CoreConnection conn, string clientOrderId, string label,
+        string action, Func<string> send,
+        Func<IReadOnlyList<TpslEntry>, IReadOnlyList<TpslEntry>, bool> applied)
+    {
+        OrderSnapshot? order = null;
+        if (conn.ForceRefreshOrders(5_000))
+        {
+            order = conn.AccountStore.GetOrders(activeOnly: true)
+                .FirstOrDefault(o => String.Equals(o.ClientOrderId, clientOrderId, StringComparison.Ordinal));
+        }
+        if (order == null || !TpslBookRead.TryRead(conn, 5_000))
+        {
+            return VendorReply.ToResult(label, send());
+        }
+
+        string symbol = order.Symbol;
+        IReadOnlyList<TpslEntry> before = TpslSplitJoinReadBack.ForSymbol(TpslBook(conn), symbol);
+        string reply = send();
+        string body = String.IsNullOrWhiteSpace(reply) ? "(empty reply)" : reply.Trim();
+
+        IReadOnlyList<TpslEntry> after = before;
+        bool confirmed = false;
+        System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 6_000)
+        {
+            System.Threading.Thread.Sleep(750);
+            if (TpslBookRead.TryRead(conn, 2_000))
+            {
+                after = TpslSplitJoinReadBack.ForSymbol(TpslBook(conn), symbol);
+                if (applied(before, after))
+                {
+                    confirmed = true;
+                    break;
+                }
+            }
+        }
+
+        if (confirmed)
+        {
+            return CommandResult.Ok(
+                $"{label}: applied — verified via TPSL book ({before.Count} → {after.Count} TPSL for {symbol}); core reply: {body}",
+                new
+                {
+                    Server = conn.Name,
+                    ClientOrderId = clientOrderId,
+                    Symbol = symbol,
+                    Action = action,
+                    TpslBefore = before.Count,
+                    TpslAfter = after.Count,
+                    CoreReply = body,
+                });
+        }
+
+        VendorOutcome outcome = VendorReply.Classify(reply, out _);
+        if (outcome is VendorOutcome.Applied or VendorOutcome.Unknown)
+        {
+            return CommandResult.Fail(
+                $"{label}: unconfirmed — core reply: {body}, but the TPSL book for {symbol} did not change " +
+                $"as expected within 6s ({before.Count} → {after.Count} TPSL). Re-check with `tpsl list`.",
+                "unconfirmed");
+        }
+        return VendorReply.ToResult(label, reply);
+    }
+
+    private static IEnumerable<TpslEntry> TpslBook(CoreConnection conn)
+    {
+        TPSLStore? store = conn.TPSLStore;
+        if (store == null)
+        {
+            return Enumerable.Empty<TpslEntry>();
+        }
+        return store.GetAll().Select(p => new TpslEntry(p.Id, p.Symbol, p.Qty));
     }
 
     private CommandResult SplitOrder(string[] args, string? targetProfile)
@@ -1754,8 +1835,9 @@ public sealed class OrdersCommand : ICommand
             }
         }
 
-        string result = conn.SplitOrder(marketType, clientOrderId, count, percentage);
-        return VendorReply.ToResult($"[{conn.Name}] Split order {clientOrderId} into {count} parts", result);
+        return SendWithTpslReadBack(conn, clientOrderId, $"[{conn.Name}] Split order {clientOrderId} into {count} parts",
+            "SPLIT", () => conn.SplitOrder(marketType, clientOrderId, count, percentage),
+            TpslSplitJoinReadBack.SplitApplied);
     }
 
     private CommandResult TransferAccountFunds(string[] args, string? targetProfile, bool confirmed)
