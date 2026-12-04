@@ -1211,14 +1211,17 @@ public sealed class OrdersCommand : ICommand
 
         MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
-        string? notification = conn.ModifyMarginType(marketType, symbol, marginType);
+        // The overload that keeps the core's success flag: an applied change replies
+        // success=true with an EMPTY message, which the text alone can't prove.
+        NotificationMessageData? notification = conn.ModifyMarginType(marketType, symbol, marginType, 10_000);
 
-        CommandResult classified = VendorReply.ToResult(
-            $"[{conn.Name}] Set margin type {symbol} {marginType}", notification);
-        return classified.Success
-            ? CommandResult.Ok(classified.Message,
-                new { Server = conn.Name, Symbol = symbol, MarginType = marginType.ToString(), Action = "SET_MARGIN_TYPE" })
-            : classified;
+        return AccountSettingReply.ToResult(
+            $"[{conn.Name}] Set margin type {symbol} {marginType}",
+            notification != null,
+            notification?.IsOk == true,
+            notification?.msgString,
+            new { Server = conn.Name, Symbol = symbol, MarginType = marginType.ToString(), Action = "SET_MARGIN_TYPE" },
+            new { Server = conn.Name, Symbol = symbol, MarginType = marginType.ToString(), Action = "SET_MARGIN_TYPE", AlreadySet = true });
     }
 
     private CommandResult SetPositionMode(string[] args, string? targetProfile, bool confirmed)
@@ -1247,14 +1250,16 @@ public sealed class OrdersCommand : ICommand
 
         MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
-        string? notification = conn.SetPositionMode(marketType, symbol, mode);
+        // See SetMarginType: judge by the success flag, not the (often empty) message.
+        NotificationMessageData? notification = conn.SetPositionMode(marketType, symbol, mode, 10_000);
 
-        CommandResult classified = VendorReply.ToResult(
-            $"[{conn.Name}] Set position mode {symbol} {mode}", notification);
-        return classified.Success
-            ? CommandResult.Ok(classified.Message,
-                new { Server = conn.Name, Symbol = symbol, Mode = mode.ToString(), Action = "SET_POSITION_MODE" })
-            : classified;
+        return AccountSettingReply.ToResult(
+            $"[{conn.Name}] Set position mode {symbol} {mode}",
+            notification != null,
+            notification?.IsOk == true,
+            notification?.msgString,
+            new { Server = conn.Name, Symbol = symbol, Mode = mode.ToString(), Action = "SET_POSITION_MODE" },
+            new { Server = conn.Name, Symbol = symbol, Mode = mode.ToString(), Action = "SET_POSITION_MODE", AlreadySet = true });
     }
 
     private CommandResult GetPositionMode(string[] args, string? targetProfile)

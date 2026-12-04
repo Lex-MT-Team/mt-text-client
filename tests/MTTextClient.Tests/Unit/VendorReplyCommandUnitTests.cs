@@ -41,20 +41,50 @@ public sealed class VendorReplyCommandUnitTests
     }
 
     [Fact]
-    public void Position_mode_unrecognised_reply_is_unconfirmed_not_ok()
+    public void Position_mode_is_judged_by_the_success_flag_not_the_text()
     {
+        // Live 2026-12-04: an applied position-mode change replies success=true with an
+        // EMPTY message, so the flag — not the text — decides.
         using Rig rig = Rig.Scripted(new SetPositionModeTypeNotificationData
         {
             success = true,
-            message = "mode adjusted",
+            message = string.Empty,
+        });
+
+        CommandResult result = rig.Run("set-position-mode", "BTCUSDT", "HEDGE", "--confirm");
+
+        result.Success.Should().BeTrue();
+        result.Message.Should().Contain("applied");
+    }
+
+    [Fact]
+    public void Position_mode_failure_with_empty_text_is_not_ok()
+    {
+        using Rig rig = Rig.Scripted(new SetPositionModeTypeNotificationData
+        {
+            success = false,
+            message = string.Empty,
         });
 
         CommandResult result = rig.Run("set-position-mode", "BTCUSDT", "HEDGE", "--confirm");
 
         result.Success.Should().BeFalse();
-        result.Code.Should().Be("unconfirmed");
-        result.Message.Should().Contain("mode adjusted");
-        result.Message.Should().Contain("unrecognised");
+        result.Code.Should().Be("rejected");
+    }
+
+    [Fact]
+    public void Margin_type_already_set_is_ok_with_already_set()
+    {
+        using Rig rig = Rig.Scripted(new ModifyMarginTypeNotificationData
+        {
+            success = false,
+            message = "No need to change margin type.",
+        });
+
+        CommandResult result = rig.Run("set-margin-type", "BTCUSDT", "CROSS", "--confirm");
+
+        result.Success.Should().BeTrue();
+        result.Message.Should().Contain("already set");
     }
 
     [Fact]
