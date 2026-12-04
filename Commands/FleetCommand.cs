@@ -1265,9 +1265,9 @@ private CommandResult HandleBatchConfig(string[] args)
                 if (kvp.Key == "BlackList.Symbols") { symbols = kvp.Value; }
             }
 
-            int marketCount = string.IsNullOrEmpty(markets) ? 0 : markets.Split(',').Length;
-            int quoteCount = string.IsNullOrEmpty(quotes) ? 0 : quotes.Split(',').Length;
-            int symbolCount = string.IsNullOrEmpty(symbols) ? 0 : symbols.Split(',').Length;
+            int marketCount = BlacklistEntryCount.Of(markets);
+            int quoteCount = BlacklistEntryCount.Of(quotes);
+            int symbolCount = BlacklistEntryCount.Of(symbols);
 
             table.AddRow(c.Name,
                 marketCount > 0 ? marketCount.ToString() : "—",
