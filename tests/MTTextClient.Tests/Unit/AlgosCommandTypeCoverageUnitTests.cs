@@ -95,6 +95,82 @@ public sealed class AlgosCommandTypeCoverageUnitTests
         result.Success.Should().Be(expectedStatus == "VERIFIED");
     }
 
+    // Live 2026-12-04: MTCore leaves symbol/marketType unset on SA rows while they run;
+    // the configured values are in argsJson, so verify must read them from there.
+    [Theory]
+    [InlineData("SA", AlgorithmGroupType.SHOTS, "3")]
+    [InlineData("SA", AlgorithmGroupType.SHOTS, "FUTURES")]
+    [InlineData("VA", AlgorithmGroupType.VECTOR, "3")]
+    public void Verify_reads_symbol_and_market_from_config_when_row_is_blank(
+        string signature, AlgorithmGroupType groupType, string marketValue)
+    {
+        using Rig rig = new(new AlgorithmData
+        {
+            id = 13,
+            name = AlgoTypeNames.Resolve(signature)!,
+            signature = signature,
+            groupType = groupType,
+            isTradingAlgo = true,
+            isRunning = true,
+            symbol = "",
+            marketType = (MarketType)0,
+            argsJson = ConfigArgs("avaxusdt", marketValue),
+        });
+
+        CommandResult result = rig.Run("verify", "13");
+
+        Field(result, "status").Should().Be("VERIFIED");
+        Field(result, "symbol").Should().Be("avaxusdt");
+        Field(result, "market").Should().Be("FUTURES");
+        result.Success.Should().BeTrue();
+        result.Message.Should().Contain("VERIFIED");
+    }
+
+    [Theory]
+    [InlineData("", "0", "BUG13_SUSPECTED")]
+    [InlineData("", "", "BUG13_SUSPECTED")]
+    [InlineData("  ", "nonsense", "BUG13_SUSPECTED")]
+    [InlineData("", "3", "RUNNING_UNCONFIRMED")]          // only one of the two resolves
+    [InlineData("avaxusdt", "0", "RUNNING_UNCONFIRMED")]
+    public void Verify_still_flags_bug13_when_config_is_also_blank(string symbolValue, string marketValue, string expectedStatus)
+    {
+        using Rig rig = new(new AlgorithmData
+        {
+            id = 14,
+            name = AlgoTypeNames.Resolve("SA")!,
+            signature = "SA",
+            groupType = AlgorithmGroupType.SHOTS,
+            isTradingAlgo = true,
+            isRunning = true,
+            symbol = "",
+            marketType = (MarketType)0,
+            argsJson = ConfigArgs(symbolValue, marketValue),
+        });
+
+        CommandResult result = rig.Run("verify", "14");
+
+        Field(result, "status").Should().Be(expectedStatus);
+        result.Success.Should().Be(expectedStatus != "BUG13_SUSPECTED");
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("0", null)]
+    [InlineData("3", MarketType.FUTURES)]
+    [InlineData(" futures ", MarketType.FUTURES)]
+    [InlineData("999", null)]
+    [InlineData("nonsense", null)]
+    public void ParseConfigMarketType_handles_numeric_and_named_values(string? raw, MarketType? expected)
+    {
+        AlgoSymbolMarket.ParseMarketType(raw).Should().Be(expected);
+    }
+
+    private static string ConfigArgs(string symbol, string marketType) =>
+        "{\"Arguments\":{" +
+        "\"symbol\":{\"name\":\"symbol\",\"argumentType\":5,\"value\":\"" + symbol + "\"}," +
+        "\"marketType\":{\"name\":\"marketType\",\"argumentType\":2,\"value\":\"" + marketType + "\"}}}";
+
     // ── CreateAlgo through `algos create` (dry run) ──────────────────────
 
     private static AlgorithmData Stored(long id, string signature, string name, string? description) => new()

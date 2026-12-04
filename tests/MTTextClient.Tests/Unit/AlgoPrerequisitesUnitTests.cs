@@ -47,6 +47,23 @@ public sealed class AlgoPrerequisitesUnitTests
     }
 
     [Fact]
+    public void A_blank_row_falls_back_to_the_algos_configured_symbol_and_market()
+    {
+        // Live 2026-12-04: MTCore leaves SA rows blank; the values are in argsJson.
+        AlgorithmData shot = Trading("", (MarketType)0);
+        shot.signature = "SA";
+        shot.argsJson = "{\"Arguments\":{" +
+            "\"symbol\":{\"name\":\"symbol\",\"value\":\"avaxusdt\"}," +
+            "\"marketType\":{\"name\":\"marketType\",\"value\":\"3\"}}}";
+
+        AlgoPrerequisite p = AlgoPrerequisite.Describe(shot);
+
+        p.Ready.Should().BeTrue();
+        p.Blockers.Should().BeEmpty();
+        p.Detail.Should().Be("prerequisites met: symbol=avaxusdt, market=FUTURES");
+    }
+
+    [Fact]
     public void A_scanner_group_is_not_blocked_by_an_unresolved_parent_row()
     {
         AlgorithmData scanner = new()
