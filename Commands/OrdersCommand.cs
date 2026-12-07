@@ -1152,6 +1152,17 @@ public sealed class OrdersCommand : ICommand
             return AlreadyAtLeverage(conn, symbol, leverage);
         }
 
+        // Binance refuses a request for the leverage it already has with "No need to change
+        // leverage". That wording has also shown up as a false refusal (wrong market, or a core
+        // that hadn't applied the change), so accept it as a no-op only when the cached
+        // leverage_info already shows the requested value.
+        if (!notification.IsOk &&
+            IsConfirmedBinanceNoChange(conn.Profile.Exchange, notification.msgString,
+                conn.ExchangeInfoStore.GetLeverageInfo(symbol, marketType).Leverages, leverage))
+        {
+            return AlreadyAtLeverage(conn, symbol, leverage);
+        }
+
         return notification.IsOk
             ? CommandResult.Ok($"[{conn.Name}] {symbol} leverage set to {leverage}x ✓",
                 new { Server = conn.Name, Symbol = symbol, Leverage = leverage, Action = "SET_LEVERAGE" })
@@ -1177,6 +1188,25 @@ public sealed class OrdersCommand : ICommand
     {
         return exchange == ExchangeType.BYBIT && !string.IsNullOrEmpty(message) &&
             message.Contains(BYBIT_LEVERAGE_NOT_MODIFIED, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public const string BINANCE_NO_NEED_TO_CHANGE_LEVERAGE = "no need to change leverage";
+
+    /// <summary>
+    /// True when Binance answered "No need to change leverage" AND the cached leverage_info
+    /// already holds the requested value for every leverage type it reports. Without that
+    /// read-back the wording alone is not trusted (see the binance false-ack history).
+    /// </summary>
+    public static bool IsConfirmedBinanceNoChange(ExchangeType exchange, string? message,
+        IReadOnlyDictionary<LeverageType, int> cachedLeverages, short leverage)
+    {
+        if (exchange != ExchangeType.BINANCE || string.IsNullOrEmpty(message) ||
+            !message.Contains(BINANCE_NO_NEED_TO_CHANGE_LEVERAGE, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return cachedLeverages.Count > 0 && cachedLeverages.Values.All(v => v == leverage);
     }
 
     private static CommandResult AlreadyAtLeverage(CoreConnection conn, string symbol, short leverage)
