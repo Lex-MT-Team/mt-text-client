@@ -1730,8 +1730,44 @@ public sealed class OrdersCommand : ICommand
             return CommandResult.Fail("Invalid JSON. Expected: {\"clientOrderId\": newPrice, ...}");
         }
 
-        string result = conn.MoveBatchOrders(marketType, orders);
-        return VendorReply.ToResult($"[{conn.Name}] Move batch ({orders.Count} orders)", result);
+        // Judge by the core's success flag: an applied batch replies with an empty message.
+        NotificationMessageData? notification = conn.MoveBatchOrders(marketType, orders);
+        return MoveBatchResult(conn.Name, marketType, orders, notification);
+    }
+
+    /// <summary>
+    /// Result of a batch move, judged by the reply's success flag (not its text).
+    /// null reply → unconfirmed (read the book back before retrying).
+    /// </summary>
+    public static CommandResult MoveBatchResult(string server, MarketType marketType,
+        IReadOnlyDictionary<string, decimal> orders, NotificationMessageData? notification)
+    {
+        string action = $"[{server}] Move batch ({orders.Count} orders)";
+        object BuildData(bool success, string message) => new
+        {
+            Server = server,
+            Market = marketType.ToString(),
+            Count = orders.Count,
+            Orders = orders.Select(kv => new { ClientOrderId = kv.Key, NewPrice = kv.Value }).ToList(),
+            Success = success,
+            Message = message,
+            Action = "MOVE_BATCH",
+        };
+
+        if (notification == null)
+        {
+            return VendorReply.Unconfirmed(action, BuildData(false, string.Empty));
+        }
+
+        string text = (notification.msgString ?? string.Empty).Trim();
+        if (notification.IsOk)
+        {
+            string suffix = string.IsNullOrEmpty(text) ? string.Empty : $" — {text}";
+            return CommandResult.Ok($"{action}: OK ✓{suffix}", BuildData(true, text));
+        }
+
+        string body = string.IsNullOrEmpty(text) ? "(empty reply)" : text;
+        return CommandResult.Fail($"{action}: FAILED — {body}", "rejected", BuildData(false, text));
     }
 
     private CommandResult JoinOrder(string[] args, string? targetProfile)
