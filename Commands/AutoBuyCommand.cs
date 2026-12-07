@@ -3,6 +3,7 @@ namespace MTTextClient.Commands;
 using System;
 using System.Collections.Generic;
 using System.Text;
+using MTShared.Network;
 using MTTextClient.Core;
 using Newtonsoft.Json;
 
@@ -123,7 +124,9 @@ public sealed class AutoBuyCommand : ICommand
             dataJson = string.Join(" ", args.GetRange(1, args.Count - 1));
         }
 
-        string result = conn.SendAutoBuyRequest(actionType, dataJson);
-        return VendorReply.ToResult($"[{conn.Name}] autobuy {actionType}", result);
+        // Keep the core's success flag: REFRESH_ASSET_PAIRS replies success=true
+        // with an empty message, which the text alone can't prove.
+        NotificationMessageData? notification = conn.SendAutoBuyRequest(actionType, dataJson, out string? requestError);
+        return AutoBuyReply.ToResult(conn.Name, actionType, notification, requestError);
     }
 }
