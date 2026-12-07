@@ -2480,17 +2480,28 @@ public sealed class CoreConnection : IDisposable
         }
     }
 
-    public string SendAutoBuyRequest(string actionType, string dataJson)
+    /// <summary>
+    /// Send an AutoBuy request and return the core's reply with its success flag kept
+    /// (<see cref="NotificationCode.OK"/> / <see cref="NotificationCode.ERROR"/>).
+    /// Live 2026-12-07: REFRESH_ASSET_PAIRS replies success=true with an EMPTY message,
+    /// so the message alone cannot prove the outcome — the flag is the only proof.
+    /// Returns null with <paramref name="requestError"/> set when the request could not
+    /// be built or sent; null with no error means no reply arrived in time.
+    /// </summary>
+    public NotificationMessageData? SendAutoBuyRequest(string actionType, string dataJson, out string? requestError)
     {
+        requestError = null;
         if (_udpClient == null)
         {
-            return "Not connected";
+            requestError = "Not connected";
+            return null;
         }
 
-        if (!Enum.TryParse<AutoBuyRequestData.RequestActionType>(actionType, true, out var action))
+        if (!Enum.TryParse<AutoBuyRequestData.RequestActionType>(actionType, true, out AutoBuyRequestData.RequestActionType action))
         {
-            return $"Unknown autobuy action: {actionType}. " +
+            requestError = $"Unknown autobuy action: {actionType}. " +
                 "Expected one of SAVE, DELETE, START, STOP, REFRESH_ASSET_PAIRS.";
+            return null;
         }
 
         AutoBuyRequestData reqData;
@@ -2500,15 +2511,19 @@ public sealed class CoreConnection : IDisposable
         }
         catch (Exception ex)
         {
-            return $"Invalid dataJson for {action}: {ex.Message}";
+            requestError = $"Invalid dataJson for {action}: {ex.Message}";
+            return null;
         }
         reqData.exchangeType = Profile.Exchange;
 
-        var r = SendAndAwaitNotification<AutoBuyInfoNotificationData>(
+        return SendAndAwaitNotification<AutoBuyInfoNotificationData>(
             send: () => _udpClient.SendAutoBuyRequest(reqData),
-            build: n => new NotificationMessageData { msgString = n.message ?? "OK" },
+            build: n => new NotificationMessageData
+            {
+                notificationCode = n.success ? NotificationCode.OK : NotificationCode.ERROR,
+                msgString = n.message ?? string.Empty,
+            },
             timeoutMs: 5_000);
-        return r?.msgString ?? "Timeout";
     }
 
     // Per-action subtype pattern: each RequestActionType maps to a
