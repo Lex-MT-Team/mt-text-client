@@ -2802,14 +2802,24 @@ public sealed class CoreConnection : IDisposable
         return r?.msgString ?? "Timeout";
     }
 
-    public string MoveBatchOrders(MarketType marketType, Dictionary<string, decimal> orders)
+    /// <summary>
+    /// Move several orders in one request. Keeps the core's success flag
+    /// (<see cref="NotificationCode.OK"/> / <see cref="NotificationCode.ERROR"/>):
+    /// live 2026-12-07 on binance-server the batch was applied (TP/SL repriced) but the
+    /// reply carried an EMPTY message, so the text alone cannot prove the outcome.
+    /// Returns null when not connected or no reply arrived in time.
+    /// </summary>
+    public NotificationMessageData? MoveBatchOrders(MarketType marketType, Dictionary<string, decimal> orders)
     {
-        if (_udpClient == null) { return "Not connected"; }
-        var r = SendAndAwaitNotification<OrderMoveNotificationData>(
+        if (_udpClient == null) { return null; }
+        return SendAndAwaitNotification<OrderMoveNotificationData>(
             send: () => _udpClient.SendMoveBatchOrdersRequest(Profile.Exchange, marketType, orders, NetworkMessagePriority.HIGH),
-            build: n => new NotificationMessageData { msgString = n.message ?? "OK" },
+            build: n => new NotificationMessageData
+            {
+                notificationCode = n.success ? NotificationCode.OK : NotificationCode.ERROR,
+                msgString = n.message ?? string.Empty,
+            },
             timeoutMs: 5_000);
-        return r?.msgString ?? "Timeout";
     }
 
     public string JoinOrder(MarketType marketType, string clientOrderId)
