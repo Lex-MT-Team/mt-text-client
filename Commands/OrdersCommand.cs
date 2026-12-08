@@ -1318,15 +1318,25 @@ public sealed class OrdersCommand : ICommand
         string? symbol = args[0].ToUpperInvariant();
         MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
-        string? notification = conn.GetPositionMode(marketType, symbol);
+        return PositionModeNotReported(conn.Name, symbol, marketType);
+    }
 
-        if (notification == null)
-        {
-            return CommandResult.Fail($"[{conn.Name}] Get position mode: timed out.");
-        }
-
-        return CommandResult.Ok($"[{conn.Name}] Position mode for {symbol}: {notification}",
-            new { Server = conn.Name, Symbol = symbol, Response = notification });
+    /// <summary>
+    /// The core cannot report a symbol's position mode: MTCore fetches it from the
+    /// exchange, then discards it and echoes the REQUEST's positionModeType (default
+    /// HEDGE) with an empty message. Proven live 2026-12-08 — a request carrying
+    /// ONE_WAY came back "ONE_WAY" on a HEDGE account (binance-server, okx-server).
+    /// So no request is sent; the caller gets a clear unsupported answer instead of
+    /// a value that always reads HEDGE. Confirm a mode change by the set reply.
+    /// </summary>
+    public static CommandResult PositionModeNotReported(string server, string symbol, MarketType marketType)
+    {
+        return CommandResult.Fail(
+            $"[{server}] Position mode for {symbol}: not reported by the core " +
+            "(its reply echoes the request, not the exchange state). " +
+            "Use the reply of mt_orders_set_position_mode to confirm a mode change.",
+            "unsupported",
+            new { Server = server, Symbol = symbol, Market = marketType.ToString(), Reported = false, Action = "GET_POSITION_MODE" });
     }
 
     private CommandResult GetPositionModeAccount(string? targetProfile)

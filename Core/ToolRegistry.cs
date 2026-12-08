@@ -541,10 +541,10 @@ public static class ToolRegistry
             Prop("confirm", "boolean", "Must be true to actually change"),
             Prop("profile", "string", "Target server profile"));
         yield return Tool("mt_orders_get_position_mode",
-            "Get current position mode (HEDGE/ONE_WAY) for a SYMBOL. " +
-            "Per-symbol query — use this on Binance/OKX where position mode is configured per pair. " +
-            "On Bybit, position mode is account-wide and the per-symbol query is not supported by the " +
-            "vendor SDK; this tool returns a clear redirect to mt_orders_get_position_mode_account.",
+            "Per-symbol position mode (HEDGE/ONE_WAY) read — NOT available: MTCore's reply echoes the " +
+            "request instead of the exchange state, so this tool returns an 'unsupported' error rather " +
+            "than a value that always reads HEDGE. Confirm a mode change by the reply of " +
+            "mt_orders_set_position_mode. On Bybit it redirects to mt_orders_get_position_mode_account.",
             Prop("symbol", "string", "Symbol (e.g. BTCUSDT) — required for per-symbol exchanges (Binance/OKX)", required: true),
             Prop("profile", "string", "Target server profile"));
         yield return Tool("mt_orders_get_position_mode_account",
