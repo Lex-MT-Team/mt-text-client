@@ -2896,22 +2896,6 @@ public sealed class CoreConnection : IDisposable
         return r?.msgString ?? "Timeout";
     }
 
-    public string GetPositionMode(MarketType marketType, string symbol)
-    {
-        if (_udpClient == null) { return "Not connected"; }
-        var reqData = new PositionModeTypeRequestData
-        {
-            exchangeType = Profile.Exchange,
-            marketType = marketType,
-            symbol = symbol ?? ""
-        };
-        var r = SendAndAwaitNotification<GetPositionModeTypeNotificationData>(
-            send: () => _udpClient.SendGetPositionModeType(reqData),
-            build: n => new NotificationMessageData { msgString = n.message ?? "OK" },
-            timeoutMs: 5_000);
-        return r?.msgString ?? "Timeout";
-    }
-
     public string SetPositionMode(MarketType marketType, string symbol, PositionModeType mode)
     {
         if (_udpClient == null) { return "Not connected"; }
