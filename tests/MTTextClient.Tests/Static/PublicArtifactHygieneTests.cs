@@ -54,7 +54,7 @@ public sealed class PublicArtifactHygieneTests
 
         string vendor = File.ReadAllText(Path.Combine(RepoPaths.Root, "lib", "vendor.json"));
         vendor.Should().Contain("\"osx-arm64\"").And.Contain("\"linux-x64\"").And.Contain("\"linux-arm64\"");
-        vendor.Should().Contain("\"core_build\": \"0.7.26798\"");
+        vendor.Should().Contain("\"core_build\": \"0.7.26832\"");
 
         string mainProject = File.ReadAllText(Path.Combine(RepoPaths.Root, "MTTextClient.csproj"));
         mainProject.Should().Contain("<Compile Remove=\"Core\\Diagnostics\\Companion\\**\" />");
