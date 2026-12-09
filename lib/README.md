@@ -4,15 +4,15 @@
 `LiteNetLib.dll` supplies its UDP transport. Both are managed assemblies pinned in
 [`vendor.json`](vendor.json) and verified by SHA-256 on every build.
 
-The client is pinned to MTCore **0.7.26798** (archive version **726798**) in
+The client is pinned to MTCore **0.7.26832** (archive version **726832**) in
 [`vendor.json`](vendor.json). This build is **not yet published on the CDN**, so the
 verified per-platform pair is committed under `lib/<rid>/`: `fetch_vendor_libs.py`
 finds the committed, hash-matching DLLs and skips the download. Once the archives
 are published, the `url`/`sha256` entries let a `--force` fetch reproduce the exact
-same bytes. The 0.7.26798 `MTShared.dll` comes from a verified local `win-x64`
+same bytes. The 0.7.26832 `MTShared.dll` comes from a verified local `win-x64`
 installer; the x64 RIDs carry those bytes and the arm64 RIDs carry the same
 assembly with its PE Machine field normalized to ARM64. The macOS and Linux
-archive `url`/`sha256` entries still reference the 725925 archives until 726798
+archive `url`/`sha256` entries still reference the 725925 archives until 726832
 archives are published. Builds do not follow the CDN's moving `version.txt`: a newer release
 can change the protocol and require source changes.
 
@@ -45,7 +45,7 @@ Use an explicit RID when the Python and .NET processes have different architectu
 | `osx-x64` | `macosx-x86_64` | `MoonTrader-macosx-x86_64-version_725925.tar.xz` |
 | `linux-x64` | `linux-x86_64` | `MoonTrader-linux-x86_64-version_725925.tar.xz` |
 | `linux-arm64` | `linux-arm64` | `MoonTrader-linux-arm64-version_725925.tar.xz` |
-| `win-x64` | `windows-x86_64` | `MoonTrader-windows-x86_64-version_726798.exe` |
+| `win-x64` | `windows-x86_64` | `MoonTrader-windows-x86_64-version_726832.exe` |
 
 Other targets fail explicitly, including native Windows ARM64. Selecting a target
 for a cross-build verifies and compiles its assemblies; running its tests still
