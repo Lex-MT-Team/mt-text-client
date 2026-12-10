@@ -6,6 +6,7 @@ using System.IO;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using MTTextClient.Commands;
@@ -1378,7 +1379,7 @@ public sealed class McpServer
             "mt_deposit_address" => $"deposit address {arguments["coin"]?.Value<string>() ?? ""} {arguments["network"]?.Value<string>() ?? ""}{profileSuffix}",
 
             // Extended Orders
-            "mt_orders_move_batch" => $"orders move-batch {arguments["orders_json"]?.Value<string>() ?? ""} {arguments["market"]?.Value<string>() ?? ""}{profileSuffix}",
+            "mt_orders_move_batch" => $"orders move-batch {arguments["orders_json"]?.Value<string>() ?? ""} {arguments["market"]?.Value<string>() ?? ""}{profileSuffix}{confirm}",
             "mt_orders_join" => $"orders join {arguments["client_order_id"]?.Value<string>() ?? ""} {arguments["market"]?.Value<string>() ?? ""}{profileSuffix}",
             "mt_orders_split" => $"orders split {arguments["client_order_id"]?.Value<string>() ?? ""} {arguments["count"]?.Value<string>() ?? "2"} {arguments["percentage"]?.Value<string>() ?? "50"} {arguments["market"]?.Value<string>() ?? ""}{profileSuffix}",
             "mt_fund_transfer" => $"orders fund-transfer {arguments["from_account"]?.Value<string>() ?? ""} {arguments["asset"]?.Value<string>() ?? ""} {arguments["amount"]?.Value<string>() ?? ""} {arguments["to_account"]?.Value<string>() ?? ""}{profileSuffix}{confirm}",
@@ -1412,8 +1413,11 @@ public sealed class McpServer
             // order_type is appended as `--order-type <type>` when provided.
             // The handler defaults to MARKET when the flag is absent — back-compat with
             // earlier callers that didn't pass order_type.
-            "mt_orders_close_by_tpsl" => $"orders close-by-tpsl {arguments["symbol"]?.Value<string>() ?? ""} {arguments["market"]?.Value<string>() ?? ""} {arguments["side"]?.Value<string>() ?? ""}{BuildOrderTypeArg(arguments)}{profileSuffix}{confirm}",
-            "mt_orders_reset_tpsl" => $"orders reset-tpsl {arguments["symbol"]?.Value<string>() ?? ""} {arguments["market"]?.Value<string>() ?? ""} {arguments["side"]?.Value<string>() ?? ""}{profileSuffix}{confirm}",
+            // market/side are emitted as --market/--side FLAGS: both parsers only read
+            // flags, so the old positional form silently dropped them (side fell back to
+            // BOTH, which on a HEDGE account could resolve a stale closed position).
+            "mt_orders_close_by_tpsl" => $"orders close-by-tpsl {arguments["symbol"]?.Value<string>() ?? ""}{BuildPositionFlags(arguments)}{BuildOrderTypeArg(arguments)}{profileSuffix}{confirm}",
+            "mt_orders_reset_tpsl" => $"orders reset-tpsl {arguments["symbol"]?.Value<string>() ?? ""}{BuildPositionFlags(arguments)}{profileSuffix}{confirm}",
             // Active Order TP/SL/TS Update
             "mt_orders_update_tpsl" => BuildUpdateOrderTpslCommand(arguments, profileSuffix, confirm),
 
@@ -1865,6 +1869,28 @@ public sealed class McpServer
         string norm = ot.Trim().ToUpperInvariant();
         if (norm != "MARKET" && norm != "LIMIT") return "";
         return $" --order-type {norm}";
+    }
+
+    /// <summary>
+    /// Render optional <c>--market</c> / <c>--side</c> flags for the position-scoped
+    /// TPSL commands (reset-tpsl / close-by-tpsl). Values are a single token
+    /// (whitespace stripped, upper-cased) so a value can't smuggle extra flags; an
+    /// absent/blank value emits nothing (the command keeps its FUTURES / BOTH default).
+    /// </summary>
+    private static string BuildPositionFlags(JObject arguments)
+    {
+        string flags = "";
+        string? market = arguments["market"]?.Value<string>();
+        if (!string.IsNullOrWhiteSpace(market))
+        {
+            flags += $" --market {Regex.Replace(market, @"\s+", "").ToUpperInvariant()}";
+        }
+        string? side = arguments["side"]?.Value<string>();
+        if (!string.IsNullOrWhiteSpace(side))
+        {
+            flags += $" --side {Regex.Replace(side, @"\s+", "").ToUpperInvariant()}";
+        }
+        return flags;
     }
 
     /// <summary>
@@ -3711,8 +3737,7 @@ public sealed class McpServer
         DateTime deadline = DateTime.UtcNow.AddMilliseconds(2500);
         while (DateTime.UtcNow < deadline)
         {
-            bool anyStillThere = conn.AlertStore.GetAll().Any(a => ids.Contains(a.id));
-            if (!anyStillThere)
+            if (AlertReadBack.AllGone(ids, conn.AlertStore.GetAll().Select(a => a.id)))
             {
                 how = "read back from the alerts subscription: ids absent";
                 return true;
@@ -3720,6 +3745,49 @@ public sealed class McpServer
             System.Threading.Thread.Sleep(150);
         }
         how = "ids still present after 2.5s";
+        return false;
+    }
+
+    /// <summary>
+    /// The ids currently in the alerts book, subscribing first so an
+    /// apply_to_all mutation can capture its targets before the send.
+    /// </summary>
+    private static List<long> AlertBookIds(CoreConnection conn)
+    {
+        if (!conn.IsAlertsSubscribed)
+        {
+            conn.SubscribeAlerts();
+        }
+        return conn.AlertStore.GetAll().Select(a => a.id).ToList();
+    }
+
+    /// <summary>
+    /// set_running replies with an empty message too; confirm it by waiting for
+    /// every target to show the requested running state in the subscription book.
+    /// </summary>
+    private bool ReadBackAlertsRunning(CoreConnection conn, IReadOnlyCollection<long> ids, bool running, out string how)
+    {
+        how = "no read-back";
+        if (ids.Count == 0)
+        {
+            how = "nothing to read back";
+            return true;
+        }
+        if (!conn.IsAlertsSubscribed)
+        {
+            conn.SubscribeAlerts();
+        }
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(2500);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (AlertReadBack.AllInRunningState(ids, conn.AlertStore.GetAll().Select(a => (a.id, a.isRunning)), running))
+            {
+                how = $"read back from the alerts subscription: running={running.ToString().ToLowerInvariant()}";
+                return true;
+            }
+            System.Threading.Thread.Sleep(150);
+        }
+        how = $"running state not {running.ToString().ToLowerInvariant()} after 2.5s";
         return false;
     }
 
@@ -3735,11 +3803,15 @@ public sealed class McpServer
         if (!applyToAll && ids.Count == 0)
             return new JObject { ["error"] = "either alert_ids (csv) or apply_to_all=true is required" };
 
+        // apply_to_all: capture the book BEFORE the send so the read-back can prove
+        // those alerts are gone (the vendor reply is empty either way).
+        IReadOnlyCollection<long> deleteTargets = AlertReadBack.Targets(ids, applyToAll,
+            applyToAll ? AlertBookIds(conn) : Enumerable.Empty<long>());
         string serverMsg = conn.SendAlertsDelete(ids, applyToAll);
         VendorOutcome deleteOutcome = VendorReply.Classify(serverMsg, out string? deleteCode);
         bool deleteAccepted = deleteOutcome is VendorOutcome.Applied or VendorOutcome.NoChange or VendorOutcome.AlreadyAbsent;
         string deleteEvidence = "vendor reply";
-        if (!deleteAccepted && !applyToAll && ReadBackAlertsGone(conn, ids, out string deleteHow))
+        if (!deleteAccepted && ReadBackAlertsGone(conn, deleteTargets, out string deleteHow))
         {
             deleteAccepted = true;
             deleteCode = "applied";
@@ -3771,14 +3843,24 @@ public sealed class McpServer
         if (!applyToAll && ids.Count == 0)
             return new JObject { ["error"] = "either alert_ids (csv) or apply_to_all=true is required" };
 
+        IReadOnlyCollection<long> runTargets = AlertReadBack.Targets(ids, applyToAll,
+            applyToAll ? AlertBookIds(conn) : Enumerable.Empty<long>());
         string serverMsg = conn.SendAlertsSetRunning(ids, running, applyToAll);
         VendorOutcome runOutcome = VendorReply.Classify(serverMsg, out string? runCode);
         bool runAccepted = runOutcome is VendorOutcome.Applied or VendorOutcome.NoChange or VendorOutcome.AlreadyAbsent;
+        string runEvidence = "vendor reply";
+        if (!runAccepted && ReadBackAlertsRunning(conn, runTargets, running, out string runHow))
+        {
+            runAccepted = true;
+            runCode = "applied";
+            runEvidence = runHow;
+        }
         return new JObject
         {
             ["ok"] = runAccepted,
             ["success"] = runAccepted,
             ["outcome"] = runCode ?? runOutcome.ToString().ToLowerInvariant(),
+            ["evidence"] = runEvidence,
             ["error"] = runAccepted ? null : (runCode ?? "unconfirmed"),
             ["message"] = serverMsg,
             ["targeted_ids"] = new JArray(ids.ConvertAll(x => (JToken)x)),

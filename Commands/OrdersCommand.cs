@@ -843,6 +843,11 @@ public sealed class OrdersCommand : ICommand
                 $"  Re-run with --confirm flag.");
         }
 
+        // MTCore 0.7.26721+ added OrderRequestData.maxOrderBufferType/maxOrderBuffer
+        // (serialized after orderAutoAdjustment). BuildOrderRequest leaves them at their
+        // defaults ((byte)0 / 0f) to match the native manual-order paths (BotClient
+        // CommandAddOrder, MoonTrader OrderFormVE), which never set them; the buffer only
+        // applies alongside orderAutoAdjustment, which we also leave off.
         var orderRequest = BuildOrderRequest(
             conn.Profile.Exchange, marketType, symbol, side, qty, price,
             positionSide, reduceOnly, orderType, emulated, iceberg);
@@ -1125,24 +1130,89 @@ public sealed class OrdersCommand : ICommand
             return CommandResult.Fail($"[{conn.Name}] ⚠ Set {symbol} leverage to {leverage}x? Re-run with --confirm.");
         }
 
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
-        NotificationMessageData? notification = conn.ModifyLeverage(marketType, symbol, leverage);
+        // Bybit rejects a single CROSS-typed leverage request on an isolated-margin account
+        // ("Leverage CROSS isn't available"); the native client sets Bybit leverage through the
+        // buy/sell request instead, so mirror that with buy = sell = leverage.
+        NotificationMessageData? notification = conn.Profile.Exchange == ExchangeType.BYBIT
+            ? conn.ModifyLeverageBuySell(marketType, symbol, leverage, leverage)
+            : conn.ModifyLeverage(marketType, symbol, leverage);
 
         if (notification == null)
         {
             return VendorReply.Unconfirmed($"[{conn.Name}] Set leverage {symbol} {leverage}x");
         }
 
+        // Bybit refuses a request for the leverage it already has with "leverage not modified".
+        // Always send — the cached leverage can lag — and turn only that refusal into a no-op
+        // success.
+        if (!notification.IsOk && IsAlreadyAtLeverage(conn.Profile.Exchange, notification.msgString))
+        {
+            return AlreadyAtLeverage(conn, symbol, leverage);
+        }
+
+        // Binance refuses a request for the leverage it already has with "No need to change
+        // leverage". That wording has also shown up as a false refusal (wrong market, or a core
+        // that hadn't applied the change), so accept it as a no-op only when the cached
+        // leverage_info already shows the requested value.
+        if (!notification.IsOk &&
+            IsConfirmedBinanceNoChange(conn.Profile.Exchange, notification.msgString,
+                conn.ExchangeInfoStore.GetLeverageInfo(symbol, marketType).Leverages, leverage))
+        {
+            return AlreadyAtLeverage(conn, symbol, leverage);
+        }
+
         return notification.IsOk
             ? CommandResult.Ok($"[{conn.Name}] {symbol} leverage set to {leverage}x ✓",
                 new { Server = conn.Name, Symbol = symbol, Leverage = leverage, Action = "SET_LEVERAGE" })
             : CommandResult.Fail($"[{conn.Name}] Set leverage FAILED — {notification.notificationCode}: {notification}");
+    }
+
+    public const string BYBIT_LEVERAGE_NOT_MODIFIED = "leverage not modified";
+
+    /// <summary>
+    /// Market for a derivatives-only request (leverage, margin type, position mode, position
+    /// margin). The trade-pair lookup is keyed by symbol only, so a symbol listed on both SPOT
+    /// and FUTURES (BTCUSDT) returns whichever market loaded last. A SPOT leverage request made
+    /// Binance answer "No need to change leverage" and Bybit answer "Illegal category",
+    /// intermittently. Use the looked-up market only when it is DELIVERY (coin-margined
+    /// symbols), and FUTURES otherwise — the same default leverage_info uses.
+    /// </summary>
+    public static MarketType DerivativesMarketFor(MarketType? lookedUp)
+    {
+        return lookedUp == MarketType.DELIVERY ? MarketType.DELIVERY : MarketType.FUTURES;
+    }
+
+    public static bool IsAlreadyAtLeverage(ExchangeType exchange, string? message)
+    {
+        return exchange == ExchangeType.BYBIT && !string.IsNullOrEmpty(message) &&
+            message.Contains(BYBIT_LEVERAGE_NOT_MODIFIED, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public const string BINANCE_NO_NEED_TO_CHANGE_LEVERAGE = "no need to change leverage";
+
+    /// <summary>
+    /// True when Binance answered "No need to change leverage" AND the cached leverage_info
+    /// already holds the requested value for every leverage type it reports. Without that
+    /// read-back the wording alone is not trusted (see the binance false-ack history).
+    /// </summary>
+    public static bool IsConfirmedBinanceNoChange(ExchangeType exchange, string? message,
+        IReadOnlyDictionary<LeverageType, int> cachedLeverages, short leverage)
+    {
+        if (exchange != ExchangeType.BINANCE || string.IsNullOrEmpty(message) ||
+            !message.Contains(BINANCE_NO_NEED_TO_CHANGE_LEVERAGE, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return cachedLeverages.Count > 0 && cachedLeverages.Values.All(v => v == leverage);
+    }
+
+    private static CommandResult AlreadyAtLeverage(CoreConnection conn, string symbol, short leverage)
+    {
+        return CommandResult.Ok($"[{conn.Name}] {symbol} leverage set to {leverage}x ✓ (already {leverage}x, exchange reported no change)",
+            new { Server = conn.Name, Symbol = symbol, Leverage = leverage, Action = "SET_LEVERAGE", AlreadySet = true });
     }
 
     private CommandResult SetMarginType(string[] args, string? targetProfile, bool confirmed)
@@ -1169,21 +1239,19 @@ public sealed class OrdersCommand : ICommand
             return CommandResult.Fail($"[{conn.Name}] ⚠ Set {symbol} margin type to {marginType}? Re-run with --confirm.");
         }
 
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
-        string? notification = conn.ModifyMarginType(marketType, symbol, marginType);
+        // The overload that keeps the core's success flag: an applied change replies
+        // success=true with an EMPTY message, which the text alone can't prove.
+        NotificationMessageData? notification = conn.ModifyMarginType(marketType, symbol, marginType, 10_000);
 
-        CommandResult classified = VendorReply.ToResult(
-            $"[{conn.Name}] Set margin type {symbol} {marginType}", notification);
-        return classified.Success
-            ? CommandResult.Ok(classified.Message,
-                new { Server = conn.Name, Symbol = symbol, MarginType = marginType.ToString(), Action = "SET_MARGIN_TYPE" })
-            : classified;
+        return AccountSettingReply.ToResult(
+            $"[{conn.Name}] Set margin type {symbol} {marginType}",
+            notification != null,
+            notification?.IsOk == true,
+            notification?.msgString,
+            new { Server = conn.Name, Symbol = symbol, MarginType = marginType.ToString(), Action = "SET_MARGIN_TYPE" },
+            new { Server = conn.Name, Symbol = symbol, MarginType = marginType.ToString(), Action = "SET_MARGIN_TYPE", AlreadySet = true });
     }
 
     private CommandResult SetPositionMode(string[] args, string? targetProfile, bool confirmed)
@@ -1210,21 +1278,18 @@ public sealed class OrdersCommand : ICommand
             return CommandResult.Fail($"[{conn.Name}] ⚠ Set {symbol} position mode to {mode}? Re-run with --confirm.");
         }
 
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
-        string? notification = conn.SetPositionMode(marketType, symbol, mode);
+        // See SetMarginType: judge by the success flag, not the (often empty) message.
+        NotificationMessageData? notification = conn.SetPositionMode(marketType, symbol, mode, 10_000);
 
-        CommandResult classified = VendorReply.ToResult(
-            $"[{conn.Name}] Set position mode {symbol} {mode}", notification);
-        return classified.Success
-            ? CommandResult.Ok(classified.Message,
-                new { Server = conn.Name, Symbol = symbol, Mode = mode.ToString(), Action = "SET_POSITION_MODE" })
-            : classified;
+        return AccountSettingReply.ToResult(
+            $"[{conn.Name}] Set position mode {symbol} {mode}",
+            notification != null,
+            notification?.IsOk == true,
+            notification?.msgString,
+            new { Server = conn.Name, Symbol = symbol, Mode = mode.ToString(), Action = "SET_POSITION_MODE" },
+            new { Server = conn.Name, Symbol = symbol, Mode = mode.ToString(), Action = "SET_POSITION_MODE", AlreadySet = true });
     }
 
     private CommandResult GetPositionMode(string[] args, string? targetProfile)
@@ -1251,22 +1316,27 @@ public sealed class OrdersCommand : ICommand
         }
 
         string? symbol = args[0].ToUpperInvariant();
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
-        string? notification = conn.GetPositionMode(marketType, symbol);
+        return PositionModeNotReported(conn.Name, symbol, marketType);
+    }
 
-        if (notification == null)
-        {
-            return CommandResult.Fail($"[{conn.Name}] Get position mode: timed out.");
-        }
-
-        return CommandResult.Ok($"[{conn.Name}] Position mode for {symbol}: {notification}",
-            new { Server = conn.Name, Symbol = symbol, Response = notification });
+    /// <summary>
+    /// The core cannot report a symbol's position mode: MTCore fetches it from the
+    /// exchange, then discards it and echoes the REQUEST's positionModeType (default
+    /// HEDGE) with an empty message. Proven live 2026-12-08 — a request carrying
+    /// ONE_WAY came back "ONE_WAY" on a HEDGE account (binance-server, okx-server).
+    /// So no request is sent; the caller gets a clear unsupported answer instead of
+    /// a value that always reads HEDGE. Confirm a mode change by the set reply.
+    /// </summary>
+    public static CommandResult PositionModeNotReported(string server, string symbol, MarketType marketType)
+    {
+        return CommandResult.Fail(
+            $"[{server}] Position mode for {symbol}: not reported by the core " +
+            "(its reply echoes the request, not the exchange state). " +
+            "Use the reply of mt_orders_set_position_mode to confirm a mode change.",
+            "unsupported",
+            new { Server = server, Symbol = symbol, Market = marketType.ToString(), Reported = false, Action = "GET_POSITION_MODE" });
     }
 
     private CommandResult GetPositionModeAccount(string? targetProfile)
@@ -1429,12 +1499,7 @@ public sealed class OrdersCommand : ICommand
                 $"[{conn.Name}] ⚠ {action} {amount} margin on {symbol} {posSide}? Re-run with --confirm.");
         }
 
-        MarketType marketType = MarketType.FUTURES;
-        TradePairSnapshot? pairInfo = conn.ExchangeInfoStore.GetTradePair(symbol);
-        if (pairInfo != null)
-        {
-            marketType = pairInfo.MarketType;
-        }
+        MarketType marketType = DerivativesMarketFor(conn.ExchangeInfoStore.GetTradePair(symbol)?.MarketType);
 
         NotificationMessageData? notification = conn.ChangePositionMargin(
             marketType, symbol, posSide, amount, isAdd);
@@ -1675,8 +1740,44 @@ public sealed class OrdersCommand : ICommand
             return CommandResult.Fail("Invalid JSON. Expected: {\"clientOrderId\": newPrice, ...}");
         }
 
-        string result = conn.MoveBatchOrders(marketType, orders);
-        return VendorReply.ToResult($"[{conn.Name}] Move batch ({orders.Count} orders)", result);
+        // Judge by the core's success flag: an applied batch replies with an empty message.
+        NotificationMessageData? notification = conn.MoveBatchOrders(marketType, orders);
+        return MoveBatchResult(conn.Name, marketType, orders, notification);
+    }
+
+    /// <summary>
+    /// Result of a batch move, judged by the reply's success flag (not its text).
+    /// null reply → unconfirmed (read the book back before retrying).
+    /// </summary>
+    public static CommandResult MoveBatchResult(string server, MarketType marketType,
+        IReadOnlyDictionary<string, decimal> orders, NotificationMessageData? notification)
+    {
+        string action = $"[{server}] Move batch ({orders.Count} orders)";
+        object BuildData(bool success, string message) => new
+        {
+            Server = server,
+            Market = marketType.ToString(),
+            Count = orders.Count,
+            Orders = orders.Select(kv => new { ClientOrderId = kv.Key, NewPrice = kv.Value }).ToList(),
+            Success = success,
+            Message = message,
+            Action = "MOVE_BATCH",
+        };
+
+        if (notification == null)
+        {
+            return VendorReply.Unconfirmed(action, BuildData(false, string.Empty));
+        }
+
+        string text = (notification.msgString ?? string.Empty).Trim();
+        if (notification.IsOk)
+        {
+            string suffix = string.IsNullOrEmpty(text) ? string.Empty : $" — {text}";
+            return CommandResult.Ok($"{action}: OK ✓{suffix}", BuildData(true, text));
+        }
+
+        string body = string.IsNullOrEmpty(text) ? "(empty reply)" : text;
+        return CommandResult.Fail($"{action}: FAILED — {body}", "rejected", BuildData(false, text));
     }
 
     private CommandResult JoinOrder(string[] args, string? targetProfile)
@@ -1702,8 +1803,89 @@ public sealed class OrdersCommand : ICommand
             }
         }
 
-        string result = conn.JoinOrder(marketType, clientOrderId);
-        return VendorReply.ToResult($"[{conn.Name}] Join order {clientOrderId}", result);
+        return SendWithTpslReadBack(conn, clientOrderId, $"[{conn.Name}] Join order {clientOrderId}", "JOIN",
+            () => conn.JoinOrder(marketType, clientOrderId), TpslSplitJoinReadBack.JoinApplied);
+    }
+
+    /// <summary>
+    /// Send a split/join and judge it by the TPSL book, not the reply text: live, the
+    /// core applies a split while replying "could not find tpsl" and applies a join
+    /// with an empty reply (see <see cref="TpslSplitJoinReadBack"/>). The book is read
+    /// for the order's symbol before and after the send. When the order or the book
+    /// can't be read first, the reply-based result is kept (no proof either way).
+    /// </summary>
+    private static CommandResult SendWithTpslReadBack(CoreConnection conn, string clientOrderId, string label,
+        string action, Func<string> send,
+        Func<IReadOnlyList<TpslEntry>, IReadOnlyList<TpslEntry>, bool> applied)
+    {
+        OrderSnapshot? order = null;
+        if (conn.ForceRefreshOrders(5_000))
+        {
+            order = conn.AccountStore.GetOrders(activeOnly: true)
+                .FirstOrDefault(o => String.Equals(o.ClientOrderId, clientOrderId, StringComparison.Ordinal));
+        }
+        if (order == null || !TpslBookRead.TryRead(conn, 5_000))
+        {
+            return VendorReply.ToResult(label, send());
+        }
+
+        string symbol = order.Symbol;
+        IReadOnlyList<TpslEntry> before = TpslSplitJoinReadBack.ForSymbol(TpslBook(conn), symbol);
+        string reply = send();
+        string body = String.IsNullOrWhiteSpace(reply) ? "(empty reply)" : reply.Trim();
+
+        IReadOnlyList<TpslEntry> after = before;
+        bool confirmed = false;
+        System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 6_000)
+        {
+            System.Threading.Thread.Sleep(750);
+            if (TpslBookRead.TryRead(conn, 2_000))
+            {
+                after = TpslSplitJoinReadBack.ForSymbol(TpslBook(conn), symbol);
+                if (applied(before, after))
+                {
+                    confirmed = true;
+                    break;
+                }
+            }
+        }
+
+        if (confirmed)
+        {
+            return CommandResult.Ok(
+                $"{label}: applied — verified via TPSL book ({before.Count} → {after.Count} TPSL for {symbol}); core reply: {body}",
+                new
+                {
+                    Server = conn.Name,
+                    ClientOrderId = clientOrderId,
+                    Symbol = symbol,
+                    Action = action,
+                    TpslBefore = before.Count,
+                    TpslAfter = after.Count,
+                    CoreReply = body,
+                });
+        }
+
+        VendorOutcome outcome = VendorReply.Classify(reply, out _);
+        if (outcome is VendorOutcome.Applied or VendorOutcome.Unknown)
+        {
+            return CommandResult.Fail(
+                $"{label}: unconfirmed — core reply: {body}, but the TPSL book for {symbol} did not change " +
+                $"as expected within 6s ({before.Count} → {after.Count} TPSL). Re-check with `tpsl list`.",
+                "unconfirmed");
+        }
+        return VendorReply.ToResult(label, reply);
+    }
+
+    private static IEnumerable<TpslEntry> TpslBook(CoreConnection conn)
+    {
+        TPSLStore? store = conn.TPSLStore;
+        if (store == null)
+        {
+            return Enumerable.Empty<TpslEntry>();
+        }
+        return store.GetAll().Select(p => new TpslEntry(p.Id, p.Symbol, p.Qty));
     }
 
     private CommandResult SplitOrder(string[] args, string? targetProfile)
@@ -1734,8 +1916,9 @@ public sealed class OrdersCommand : ICommand
             }
         }
 
-        string result = conn.SplitOrder(marketType, clientOrderId, count, percentage);
-        return VendorReply.ToResult($"[{conn.Name}] Split order {clientOrderId} into {count} parts", result);
+        return SendWithTpslReadBack(conn, clientOrderId, $"[{conn.Name}] Split order {clientOrderId} into {count} parts",
+            "SPLIT", () => conn.SplitOrder(marketType, clientOrderId, count, percentage),
+            TpslSplitJoinReadBack.SplitApplied);
     }
 
     private CommandResult TransferAccountFunds(string[] args, string? targetProfile, bool confirmed)

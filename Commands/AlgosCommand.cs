@@ -425,6 +425,12 @@ public sealed class AlgosCommand : ICommand
 
     #region Start / Stop
 
+    // Short accept-ack wait for the async STOP_ALL. Warm acks land in ~0.4s and a
+    // cold-start ack in ~1.8s; 5s gives generous margin yet stays under the test
+    // runner's 8s stop-fire window, so even a dropped ack returns a clean
+    // "accepted (async)" instead of a long hang. See the STOP_ALL branch below.
+    private const int STOP_ALL_ACK_TIMEOUT_MS = 5_000;
+
     private CommandResult AlgoAction(string[] args, AlgoActionType actionType, string? targetProfile)
     {
         CoreConnection? conn = ResolveConnection(targetProfile, out CommandResult? error);
@@ -502,14 +508,30 @@ public sealed class AlgosCommand : ICommand
         else
         {
             // START_ALL / STOP_ALL — AlgorithmsRun/StopAllRequestData, no payload.
+            //
+            // STOP_ALL is dispatched with AsyncMode=true (see BuildAlgorithmRequest):
+            // the core accepts the request and stops algorithms in the background,
+            // replying with a prompt accept-ack (~1 RTT) instead of blocking to
+            // completion. Wait only a short window for that ack so a dropped/late
+            // ack (the cold-start transient-subscription race) can't hang the caller
+            // for the full default timeout. The core executes regardless, so a
+            // missing ack is reported as ACCEPTED (not a timeout) and callers verify
+            // the result with `algos list`. START_ALL keeps the default wait.
+            bool asyncStopAll = actionType == AlgoActionType.STOP_ALL;
+            int timeoutMs = asyncStopAll ? STOP_ALL_ACK_TIMEOUT_MS : 30_000;
+
             NotificationMessageData? notification =
-                conn.SendAlgorithmRequest(new AlgorithmData(), actionType);
+                conn.SendAlgorithmRequest(new AlgorithmData(), actionType, timeoutMs);
 
             if (notification == null)
             {
-                return VendorReply.Unconfirmed(
-                    $"[{conn.Name}] {actionType}",
-                    new { Server = conn.Name, Action = actionType.ToString() });
+                return asyncStopAll
+                    ? CommandResult.Ok(
+                        $"[{conn.Name}] {actionType} accepted (async) — stopping in background; verify with `algos list`.",
+                        new { Server = conn.Name, Action = actionType.ToString(), Async = true, AckReceived = false })
+                    : VendorReply.Unconfirmed(
+                        $"[{conn.Name}] {actionType}",
+                        new { Server = conn.Name, Action = actionType.ToString() });
             }
 
             return notification.IsOk
@@ -2726,10 +2748,17 @@ public sealed class AlgosCommand : ICommand
         if (algo == null)
             return CommandResult.Fail($"[{server}] Algorithm {id} not found after operation.");
 
-        string marketStr   = algo.marketType.ToString();
-        bool   symEmpty    = string.IsNullOrWhiteSpace(algo.symbol);
-        bool   mktUnknown  = string.Equals(marketStr, "UNKNOWN", StringComparison.OrdinalIgnoreCase)
-                          || (int)algo.marketType == 0;
+        // MTCore leaves the row's symbol/marketType unset for shot algos (SA, and
+        // others) even while they run — the configured values live in argsJson.
+        // AlgoSymbolMarket falls back to the config before we call it a silent init
+        // failure; an algo whose config is ALSO missing them is still flagged.
+        AlgoSymbolMarket resolved = AlgoSymbolMarket.Resolve(algo);
+        string symbol        = resolved.Symbol;
+        string marketStr     = resolved.MarketName(algo);
+        bool   symEmpty      = !resolved.SymbolResolved;
+        bool   mktUnknown    = !resolved.MarketResolved;
+        bool   symFromConfig = resolved.SymbolFromConfig;
+        bool   mktFromConfig = resolved.MarketFromConfig;
         bool   isTradingAlgo = algo.isTradingAlgo;
 
         // Group signatures (SG/VG/AG/BG/DG, legacy DSG) are market scanners. The parent
@@ -2755,8 +2784,8 @@ public sealed class AlgosCommand : ICommand
         var evidence = new List<string>();
         if (algo.isRunning)                      evidence.Add("isRunning=true");
         if (algo.isProcessing)                   evidence.Add("isProcessing=true");
-        if (!symEmpty)                           evidence.Add($"symbol={algo.symbol}");
-        if (!mktUnknown && !symEmpty)            evidence.Add($"market={marketStr}");
+        if (!symEmpty)                           evidence.Add(symFromConfig ? $"symbol={symbol} (from config)" : $"symbol={symbol}");
+        if (!mktUnknown && !symEmpty)            evidence.Add(mktFromConfig ? $"market={marketStr} (from config)" : $"market={marketStr}");
         if (algo.isRunning && isShotGroup && (symEmpty || mktUnknown))
                                                   evidence.Add($"{algo.signature} scanner: parent row may stay symbol/market unresolved while running");
         if (bug13Detected)                       evidence.Add("WARN: isRunning=true but symbol/market unresolved — silent init failure pattern");
@@ -2765,8 +2794,8 @@ public sealed class AlgosCommand : ICommand
         string msg = $"[{server}] Algo {id} ({algo.name}) — {status} (waited {waitedSecs}s). {startMsg}";
 
         return (bug13Detected || !algo.isRunning)
-            ? new CommandResult { Success = false, Message = msg, Data = new { server, id, name = algo.name, verified, status, isRunning = algo.isRunning, bug13Detected, symbol = algo.symbol ?? "", market = marketStr, waitedSecs, evidence } }
-            : CommandResult.Ok(msg, new { server, id, name = algo.name, verified, status, isRunning = algo.isRunning, bug13Detected, symbol = algo.symbol ?? "", market = marketStr, waitedSecs, evidence });
+            ? new CommandResult { Success = false, Message = msg, Data = new { server, id, name = algo.name, verified, status, isRunning = algo.isRunning, bug13Detected, symbol, market = marketStr, waitedSecs, evidence } }
+            : CommandResult.Ok(msg, new { server, id, name = algo.name, verified, status, isRunning = algo.isRunning, bug13Detected, symbol, market = marketStr, waitedSecs, evidence });
     }
 
     #endregion

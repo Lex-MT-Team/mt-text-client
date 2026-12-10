@@ -1,16 +1,16 @@
 {
-  "version": "726262",
-  "core_build": "0.7.26262",
+  "version": "726832",
+  "core_build": "0.7.26832",
   "platforms": {
     "osx-arm64": {
-      "url": "https://cdn3.moontrader.com/beta/macos-arm64/MoonTrader-version_726262.tar.xz",
-      "sha256": "993ea32b35583f354e993aec2922921d1db6bd1bac0a4cbb23e9ad907a4b1c68",
+      "url": "https://cdn3.moontrader.com/beta/macos-arm64/MoonTrader-macos-arm64-version_725925.tar.xz",
+      "sha256": "ececca95a257d89f1ef77651c1970a7fd9f4ed8292c19c3f480c3d444938cc91",
       "format": "tar.xz",
       "machine": "arm64",
       "files": {
         "MTShared.dll": {
           "path": "MoonTrader.app/Contents/Resources/Data/Managed/MTShared.dll",
-          "sha256": "4c8e21c9319512bf60fc298bddb91d36921aa9edd59284511aa01788f5d1016a"
+          "sha256": "bcbc9a17558904f31c0ddc2c94bb403c465c2d3052d02402aab7f288f90a94af"
         },
         "LiteNetLib.dll": {
           "path": "lib/LiteNetLib.dll",
@@ -19,14 +19,14 @@
       }
     },
     "osx-x64": {
-      "url": "https://cdn3.moontrader.com/beta/macosx-x86_64/MoonTrader-version_726262.tar.xz",
-      "sha256": "993ea32b35583f354e993aec2922921d1db6bd1bac0a4cbb23e9ad907a4b1c68",
+      "url": "https://cdn3.moontrader.com/beta/macosx-x86_64/MoonTrader-macosx-x86_64-version_725925.tar.xz",
+      "sha256": "a76c915909a5eba799503c1b8f5ba77f65a960fe3ed007d694c54fd7451448dd",
       "format": "tar.xz",
       "machine": "x64",
       "files": {
         "MTShared.dll": {
           "path": "MoonTrader.app/Contents/Resources/Data/Managed/MTShared.dll",
-          "sha256": "ad3178f54c2cb55c60a844a5d7717a076e046777787b4f5f759daa19728415da"
+          "sha256": "d7c2f2241e7bdebff521f7e23a2aeab8d55048377990cb61c4973fd60aa67102"
         },
         "LiteNetLib.dll": {
           "path": "lib/LiteNetLib.dll",
@@ -35,14 +35,14 @@
       }
     },
     "linux-x64": {
-      "url": "https://cdn3.moontrader.com/beta/linux-x86_64/MTCore-version_726262.tar.xz",
-      "sha256": "0a75db65e9a6c590283d9312244334ce80f7b9c3cea016179f13dc9b700f7bd7",
+      "url": "https://cdn3.moontrader.com/beta/linux-x86_64/MoonTrader-linux-x86_64-version_725925.tar.xz",
+      "sha256": "c0363c8b779cc1879421654daedcc6c8e004b3b1484a4d2044f2f00ef3aa6951",
       "format": "tar.xz",
       "machine": "x64",
       "files": {
         "MTShared.dll": {
           "path": "BotClient/lib/MTShared.dll",
-          "sha256": "0eea5ba7a54e1832423514a91f2e8798234a846acd7b84edd519b8b4dc28e6d4"
+          "sha256": "d7c2f2241e7bdebff521f7e23a2aeab8d55048377990cb61c4973fd60aa67102"
         },
         "LiteNetLib.dll": {
           "path": "lib/LiteNetLib.dll",
@@ -51,14 +51,14 @@
       }
     },
     "linux-arm64": {
-      "url": "https://cdn3.moontrader.com/beta/linux-arm64/MTCore-version_726262.tar.xz",
-      "sha256": "7bf3e650df96c90f9a00ca5e944ff71ac15c078c7faefd8ad363552a2d3936c6",
+      "url": "https://cdn3.moontrader.com/beta/linux-arm64/MoonTrader-linux-arm64-version_725925.tar.xz",
+      "sha256": "29256b914d0864107019bf7f90513286532631abb99163ab1384f82a365aab56",
       "format": "tar.xz",
       "machine": "arm64",
       "files": {
         "MTShared.dll": {
           "path": "BotClient/lib/MTShared.dll",
-          "sha256": "f4e2c082b79ebdeb35696c344f9c79061bf124a9931cd1361fc2eb97a0623d4c"
+          "sha256": "bcbc9a17558904f31c0ddc2c94bb403c465c2d3052d02402aab7f288f90a94af"
         },
         "LiteNetLib.dll": {
           "path": "lib/LiteNetLib.dll",
@@ -67,14 +67,14 @@
       }
     },
     "win-x64": {
-      "url": "https://cdn3.moontrader.com/beta/windows-x86_64/MTCore-version_726262.exe",
-      "sha256": "2dd411e58604a1b6862d4affbd3e2322050c970cdea6c6e03bb5192762e2b306",
+      "url": "https://cdn3.moontrader.com/beta/windows-x86_64/MoonTrader-windows-x86_64-version_726832.exe",
+      "sha256": "4777bfd21ba75eb2d9e5ba1540dec558c3f10af81f1f93614e55bea51f221a9c",
       "format": "7z-sfx",
       "machine": "x64",
       "files": {
         "MTShared.dll": {
           "path": "BotClient/lib/MTShared.dll",
-          "sha256": "012450391fd35a841a467906bd4cb8f01067dcd3641f4efc4b36a2e777619b31"
+          "sha256": "d7c2f2241e7bdebff521f7e23a2aeab8d55048377990cb61c4973fd60aa67102"
         },
         "LiteNetLib.dll": {
           "path": "lib/LiteNetLib.dll",

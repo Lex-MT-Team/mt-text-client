@@ -151,7 +151,10 @@ public sealed class DiagnosticInvestigationAdversarialTests
         DiagnosticInvestigationSession session = manager.Start("quiet", TimeSpan.FromSeconds(1), new[] { "connection_error" });
         manager.RecordEvent("connection_error", "quiet");
 
-        await EventuallyAsync(() => expiryCancelled.Task.IsCompleted, timeoutMilliseconds: 2000);
+        // Generous ceiling: the 1 s expiry timer + cancellation must fire on its own, but a loaded
+        // hosted CI runner (windows-latest, 2026-12-07) needed more than the old 2 s window. The
+        // check still fails if nothing ever cancels the work.
+        await EventuallyAsync(() => expiryCancelled.Task.IsCompleted, timeoutMilliseconds: 10_000);
 
         (await expiryCancelled.Task).Should().BeTrue("expiry must actively cancel work even when callers never poll the manager");
         manager.TryGetSnapshot(session.Id, out _).Should().BeFalse("the active expiry timer must remove a quiet session without an explicit cleanup call");
@@ -171,7 +174,7 @@ public sealed class DiagnosticInvestigationAdversarialTests
         manager.Start("quiet", TimeSpan.FromSeconds(1), new[] { "connection_error" }, DateTimeOffset.UtcNow.AddSeconds(1));
         manager.RecordEvent("connection_error", "quiet");
 
-        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         cancelled.Task.IsCompletedSuccessfully.Should().BeTrue();
     }

@@ -86,8 +86,8 @@ pass onto one tree, and re-pins the vendor assemblies to the public MTCore
   Signal sends and `ORDER_SIZE` argument edits against the new layout remain
   untested (see "Not covered").
 * Tool surface: 278 tools advertised (265 command surface + 13 read-only
-  diagnostics). Confirmation partitions 54 registry-gated / 18 command-level /
-  206 without a confirm property.
+  diagnostics). Confirmation partitions 54 registry-gated / 19 command-level /
+  205 without a confirm property.
 * Connect readiness: `connect` waits for the link and the first core status
   before returning; `--no-wait` opts out.
 * Reports: a request that receives no reply is a failed read, not an empty
@@ -233,6 +233,39 @@ assemblies.
   $0.00, and it uses the same row filter.
 * Command exceptions keep their type and stack on stderr, and the returned
   message names the exception type.
+
+### MTCore 0.7.26737 vendor upgrade
+
+Re-pinned every RID's `MTShared.dll` to 0.7.26737 (x64 RIDs: the verified
+win-x64 installer bytes; arm64 RIDs: the same assembly, PE Machine normalized).
+The public API change is additive (sub-account types and `UDPClient` methods), but
+`NetworkMessageType` gained `SUBACCOUNTS_*` (153-156) and `BUY_API_LIMITS_RESULT`
+(169), shifting every later id by +4/+5 (e.g. `CORE_TO_CLIENT_NOTIFICATION`
+157 -> 161, `AUTO_STOP_*` 169-172 -> 174-177). Against a 26737 core the 26721 DLL
+missed algo-action acks (30 s timeouts) and returned an empty autostops list.
+No call-site changes: the client uses the enum symbolically, so a rebuild against
+the new DLL picks up the new ids. Sub-account tools are not exposed yet. The
+macOS/Linux archive URLs still reference 725925 (726737 is not published).
+
+### MTCore 0.7.26721 vendor upgrade
+
+Re-pinned the win-x64 `MTShared.dll` to 0.7.26721. That build inserts
+`maxOrderBufferType` (byte) + `maxOrderBuffer` (float) into `OrderRequestData`
+after `orderAutoAdjustment`, and appends `dontMoveLimitStopAfterPrice` to
+`StopLossSettings`; against a 26721 core the old DLL mis-framed every order
+request ("sent (response timed out)"). Manual orders leave the new fields at
+their defaults, as the native client does.
+
+Auto-stops follow the 26721 schema: `AutoStopOnBalanceData` now carries
+`maxLossThreshold` (toggle+value, stored as -|x|), `quoteAsset`, `stopKeywords`,
+explicit `stopEnabled`/`pauseEnabled`/`panicSellEnabled` actions; `add` enables
+the stop action. The explicit baseline-recalculation request was removed by the
+core; `mt_autostops_baseline` now reports the core-pushed baselines
+(`AutoStopOnBalanceValuesEvent`), which `mt_autostops_list` also shows. List
+output keeps the legacy JSON keys; `algorithmCount`/`currentBalance` are gone.
+
+The osx-arm64, osx-x64, linux-x64 and linux-arm64 pins still carry the older
+assemblies: no 726721 archives are published on the CDN yet.
 
 ### Callback request completion and timeouts
 

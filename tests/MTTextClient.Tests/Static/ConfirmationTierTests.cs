@@ -42,6 +42,7 @@ public sealed class ConfirmationTierTests
         "mt_orders_close",
         "mt_orders_close_all",
         "mt_orders_move",
+        "mt_orders_move_batch",
         "mt_orders_panic_sell",
         "mt_orders_place",
         "mt_orders_set_leverage",
@@ -78,10 +79,10 @@ public sealed class ConfirmationTierTests
         tools.Count.Should().Be(278);
         registryGated.Count.Should().Be(54,
             because: "54 tools list confirm in inputSchema.required and are enforced by ConfirmGate");
-        commandLevel.Count.Should().Be(18,
-            because: "18 tools expose confirm as an optional property checked by their command");
-        noConfirm.Count.Should().Be(206,
-            because: "the rest have no confirm property at all (193 command surface + 13 read-only diagnostics)");
+        commandLevel.Count.Should().Be(19,
+            because: "19 tools expose confirm as an optional property checked by their command");
+        noConfirm.Count.Should().Be(205,
+            because: "the rest have no confirm property at all (192 command surface + 13 read-only diagnostics)");
         (registryGated.Count + commandLevel.Count + noConfirm.Count).Should().Be(tools.Count);
 
         commandLevel.OrderBy(n => n, StringComparer.Ordinal)

@@ -1,15 +1,20 @@
 # MoonTrader assemblies
 
 `MTShared.dll` supplies MoonTrader protocol types and the encrypted UDP client.
-`LiteNetLib.dll` supplies its UDP transport. Both are managed assemblies restored
-from the public MoonTrader CDN; they are not committed to this repository.
+`LiteNetLib.dll` supplies its UDP transport. Both are managed assemblies pinned in
+[`vendor.json`](vendor.json) and verified by SHA-256 on every build.
 
-The client is pinned to MTCore **0.7.26262** (archive version **726262**) in
-[`vendor.json`](vendor.json). Builds download the pinned release automatically.
-Every archive URL in that file was checked against the published CDN release, and
-each extracted pair is verified by SHA-256 on every build. Builds do not follow
-the CDN's moving `version.txt`: a newer release can change the protocol and needs
-source changes.
+The client is pinned to MTCore **0.7.26832** (archive version **726832**) in
+[`vendor.json`](vendor.json). This build is **not yet published on the CDN**, so the
+verified per-platform pair is committed under `lib/<rid>/`: `fetch_vendor_libs.py`
+finds the committed, hash-matching DLLs and skips the download. Once the archives
+are published, the `url`/`sha256` entries let a `--force` fetch reproduce the exact
+same bytes. The 0.7.26832 `MTShared.dll` comes from a verified local `win-x64`
+installer; the x64 RIDs carry those bytes and the arm64 RIDs carry the same
+assembly with its PE Machine field normalized to ARM64. The macOS and Linux
+archive `url`/`sha256` entries still reference the 725925 archives until 726832
+archives are published. Builds do not follow the CDN's moving `version.txt`: a newer release
+can change the protocol and require source changes.
 
 ## Build prerequisites and selection
 
@@ -36,11 +41,11 @@ Use an explicit RID when the Python and .NET processes have different architectu
 
 | RID | CDN channel | Archive |
 |---|---|---|
-| `osx-arm64` | `macos-arm64` | `MoonTrader-version_726262.tar.xz` |
-| `osx-x64` | `macosx-x86_64` | `MoonTrader-version_726262.tar.xz` |
-| `linux-x64` | `linux-x86_64` | `MTCore-version_726262.tar.xz` |
-| `linux-arm64` | `linux-arm64` | `MTCore-version_726262.tar.xz` |
-| `win-x64` | `windows-x86_64` | `MTCore-version_726262.exe` |
+| `osx-arm64` | `macos-arm64` | `MoonTrader-macos-arm64-version_725925.tar.xz` |
+| `osx-x64` | `macosx-x86_64` | `MoonTrader-macosx-x86_64-version_725925.tar.xz` |
+| `linux-x64` | `linux-x86_64` | `MoonTrader-linux-x86_64-version_725925.tar.xz` |
+| `linux-arm64` | `linux-arm64` | `MoonTrader-linux-arm64-version_725925.tar.xz` |
+| `win-x64` | `windows-x86_64` | `MoonTrader-windows-x86_64-version_726832.exe` |
 
 Other targets fail explicitly, including native Windows ARM64. Selecting a target
 for a cross-build verifies and compiles its assemblies; running its tests still
@@ -50,8 +55,8 @@ are hash-pinned; this is not a general claim that other vendor DLLs are portable
 
 ## Cache and offline use
 
-Restored DLLs live in gitignored `lib/<rid>/`; archives live in
-`lib/.cache/<archive-sha256>/`. Separate archive hashes prevent identical Linux
+The verified DLLs are committed under `lib/<rid>/`; downloaded archives (when
+available) live in gitignored `lib/.cache/<archive-sha256>/`. Separate archive hashes prevent identical Linux
 archive names from colliding. Every build checks **both** final DLL hashes. If
 one is missing or corrupt, a verified cached archive can repair the pair offline.
 Downloads and extraction are staged; both DLLs must validate before publication.
